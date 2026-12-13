@@ -4,20 +4,19 @@
 
 ## Отправьте проект в Git
 
-Создайте пустой удалённый репозиторий и замените адрес в первой команде. Выполните команды на компьютере из папки проекта.
+Серверная версия публикуется в ветку `main` репозитория `milady-anna/team_EdReport`. Из локальной папки проекта с настроенным `origin` отправляйте коммиты в эту ветку.
 
 ```bash
-git remote add origin git@github.com:OWNER/REPOSITORY.git
 git push -u origin main
 ```
 
 ## Первая установка на сервере
 
-Подключитесь к серверу по SSH. Для приватного репозитория серверу нужен доступ на чтение. Подставьте адрес своего репозитория и домен.
+Подключитесь к серверу по SSH и подставьте свой домен. При клонировании явно укажите ветку `main`.
 
 ```bash
 sudo install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" /opt/razdatka
-git clone git@github.com:OWNER/REPOSITORY.git /opt/razdatka
+git clone --branch main https://github.com/milady-anna/team_EdReport.git /opt/razdatka
 cd /opt/razdatka
 npm --prefix frontend ci --include=dev
 npm --prefix frontend run build
