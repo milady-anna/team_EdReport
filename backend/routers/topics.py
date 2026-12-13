@@ -1,61 +1,30 @@
-import json
-from fastapi import APIRouter, Query, HTTPException
-from typing import Optional, List
-from database import get_connection
+from typing import List, Optional
+
+from fastapi import APIRouter, HTTPException, Query
+
+from schemas import TopicOut
+from services import topics as topics_service
 
 router = APIRouter()
 
-@router.get("/api/topics", response_model=List[dict])
-async def get_topics(
-    grade: Optional[int] = Query(None, description="Класс (1-11)"),
-    subject: Optional[str] = Query(None, description="Код предмета (например, 'ru' или 'math')")
+
+@router.get("/api/topics", response_model=List[TopicOut])
+def get_topics(
+    grade: Optional[int] = Query(None, ge=1, le=11, description="Класс (1-11)"),
+    subject: Optional[str] = Query(None, max_length=20, description="Код предмета, например ru"),
 ):
-    """
-    Возвращает список тем с возможностью фильтрации по классу и предмету.
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
+    return topics_service.list_topics(grade, subject)
 
-    # Базовый запрос
-    query = "SELECT topic_id, title, subject_title, subject_code, grade FROM topics WHERE 1=1"
-    params = []
 
-    # Добавляем фильтры, если они переданы
-    if grade is not None:
-        query += " AND grade = ?"
-        params.append(grade)
-        
-    if subject is not None:
-        query += " AND subject_code = ?"
-        params.append(subject)
+@router.get("/api/topics/grades", response_model=List[int])
+def get_grades(subject: Optional[str] = Query(None, max_length=20)):
+    """Классы, для которых есть темы (чтобы не показывать пустой список)."""
+    return topics_service.list_grades(subject)
 
-    # Сортируем по названию предмета и классу
-    query += " ORDER BY subject_title, grade, title"
 
-    cursor.execute(query, params)
-    rows = cursor.fetchall()
-    
-    # Превращаем sqlite3.Row в словари
-    topics = [dict(row) for row in rows]
-    
-    conn.close()
-    return topics
-
-@router.get("/api/topics/{topic_id}")
-async def get_topic(topic_id: str):
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM topics WHERE topic_id = ?", (topic_id,))
-    row = cursor.fetchone()
-    conn.close()
-
-    if row is None:
+@router.get("/api/topics/{topic_id}", response_model=TopicOut)
+def get_topic(topic_id: str):
+    topic = topics_service.get_topic_public(topic_id)
+    if topic is None:
         raise HTTPException(status_code=404, detail="Тема не найдена")
-
-    topic = dict(row)
-    try:
-        topic["examples"] = json.loads(topic["examples"])
-    except (json.JSONDecodeError, TypeError):
-        topic["examples"] = []
-
     return topic
