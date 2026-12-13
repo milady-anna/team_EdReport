@@ -1,0 +1,58 @@
+name: razdatka
+
+services:
+  web:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:${WEB_PORT:-5173}:8080"
+    depends_on:
+      gateway:
+        condition: service_healthy
+
+  gateway:
+    build: ./services/gateway
+    environment:
+      DOCUMENTS_URL: http://documents:8000
+      GENERATION_URL: http://generation:8000
+      DATA_DIR: /data
+      DAILY_LIMIT: ${DAILY_LIMIT:-20}
+      DAILY_PEER_LIMIT: ${DAILY_PEER_LIMIT:-200}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    volumes:
+      - gateway-data:/data
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+    depends_on:
+      documents:
+        condition: service_healthy
+      generation:
+        condition: service_healthy
+
+  documents:
+    build: ./services/documents
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+
+  generation:
+    build: ./services/generation
+    environment:
+      GENERATION_MODE: ${GENERATION_MODE:-demo}
+      GIGACHAT_CREDENTIALS: ${GIGACHAT_CREDENTIALS:-}
+      GIGACHAT_ACCESS_TOKEN: ${GIGACHAT_ACCESS_TOKEN:-}
+      GIGACHAT_SCOPE: ${GIGACHAT_SCOPE:-GIGACHAT_API_PERS}
+      GIGACHAT_MODEL: ${GIGACHAT_MODEL:-GigaChat-2}
+      GIGACHAT_CA_BUNDLE_FILE: ${GIGACHAT_CA_BUNDLE_FILE:-}
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  gateway-data:

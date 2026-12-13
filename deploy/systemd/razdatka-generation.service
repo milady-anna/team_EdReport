@@ -1,0 +1,24 @@
+[Unit]
+Description=Razdatka GigaChat generation
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=razdatka
+Group=razdatka
+WorkingDirectory=/opt/razdatka
+LoadCredential=gigachat:/etc/razdatka/gigachat.key
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+Environment=GIGACHAT_CREDENTIALS_FILE=%d/gigachat
+Environment=GIGACHAT_CA_BUNDLE_FILE=/etc/razdatka/gigachat-ca.pem
+EnvironmentFile=-/etc/razdatka/gigachat.env
+ExecStart=/usr/bin/env GENERATION_MODE=gigachat /opt/razdatka/.venv/bin/python -m uvicorn app:app --app-dir /opt/razdatka/services/generation --host 127.0.0.1 --port 8002
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

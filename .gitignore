@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+compose.override.yaml
+.venv/
+__pycache__/
+*.py[cod]
+node_modules/
+dist/
+data/
+certs/
+.DS_Store
