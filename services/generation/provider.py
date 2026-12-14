@@ -2,15 +2,20 @@ import asyncio
 import json
 import logging
 import os
+import re
 import ssl
 import time
+from dataclasses import asdict, dataclass, field
+from hashlib import sha256
 from pathlib import Path
+from typing import Protocol
 from uuid import uuid4
 
 import httpx
 
 
 logger = logging.getLogger(__name__)
+metrics_logger = logging.getLogger("uvicorn.error.gigachat")
 
 
 class ProviderError(Exception):
@@ -21,6 +26,22 @@ class ProviderError(Exception):
 
 class AuthorizationFileError(Exception):
     pass
+
+
+class CompletionProvider(Protocol):
+    async def complete(self, system: str, prompt: str, max_tokens: int, schema: dict) -> dict: ...
+
+
+@dataclass
+class CompletionMetrics:
+    stage: str
+    requested_model: str
+    temperature: float
+    reported_model: str | None = None
+    status: int | None = None
+    attempts: int = 0
+    schema_fallback_status: int | None = None
+    usage: dict[str, int] = field(default_factory=dict)
 
 
 def _authorization_value(raw: str, scheme: str) -> str:
@@ -55,7 +76,7 @@ def configured(authorization: tuple[str, str] | None = None) -> bool:
         return False
 
 
-def _inference_schema(schema: dict) -> dict:
+def inference_schema(schema: dict) -> dict:
     definitions = schema.get("$defs", {})
 
     # Keep the generation grammar small. The engine validates all length and shape limits again locally.
@@ -81,8 +102,11 @@ def _inference_schema(schema: dict) -> dict:
 
 
 class GigaChat:
-    def __init__(self, authorization: tuple[str, str] | None = None) -> None:
+    def __init__(self, authorization: tuple[str, str] | None = None, *, temperature: float | None = None) -> None:
         self.model = os.getenv("GIGACHAT_MODEL") or "GigaChat-2"
+        self.temperature = float(os.getenv("GIGACHAT_TEMPERATURE", "0.25")) if temperature is None else temperature
+        if not 0 <= self.temperature <= 2:
+            raise ValueError("GIGACHAT_TEMPERATURE must be between 0 and 2")
         self.base_url = (os.getenv("GIGACHAT_BASE_URL") or "https://api.giga.chat/v1").rstrip("/")
         self.auth_url = os.getenv("GIGACHAT_AUTH_URL") or "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
         self.credentials, self.access_token = authorization if authorization is not None else load_authorization()
@@ -92,6 +116,7 @@ class GigaChat:
         self.auth_lock = asyncio.Lock()
         self.request_limit = asyncio.Semaphore(1 if self.scope == "GIGACHAT_API_PERS" else 3)
         self.native_schemas = os.getenv("GIGACHAT_NATIVE_SCHEMAS", "true").strip().lower() not in {"0", "false", "no", "off"}
+        self.unsupported_schemas: set[str] = set()
         ca_bundle = os.getenv("GIGACHAT_CA_BUNDLE_FILE")
         self.client = httpx.AsyncClient(
             verify=self._ssl_context(ca_bundle),
@@ -155,11 +180,25 @@ class GigaChat:
             return self.token
 
     async def complete(self, system: str, prompt: str, max_tokens: int, schema: dict) -> dict:
+        metrics = CompletionMetrics(schema.get("title", "completion"), self.model, self.temperature)
+        started = time.monotonic()
+        try:
+            return await self._complete(system, prompt, max_tokens, schema, metrics)
+        finally:
+            elapsed_ms = round((time.monotonic() - started) * 1000)
+            metrics_logger.info(
+                "GigaChat stage=%s model=%s temperature=%s status=%s attempts=%d fallback=%s tokens=%s elapsed_ms=%d",
+                metrics.stage, metrics.reported_model or self.model, self.temperature, metrics.status,
+                metrics.attempts, metrics.schema_fallback_status, metrics.usage.get("total_tokens"), elapsed_ms,
+                extra={"gigachat_metrics": {**asdict(metrics), "elapsed_ms": elapsed_ms}},
+            )
+
+    async def _complete(self, system: str, prompt: str, max_tokens: int, schema: dict, metrics: CompletionMetrics) -> dict:
         token = await self._token()
-        status, content = await self._chat(token, system, prompt, max_tokens, schema)
+        status, content = await self._chat(token, system, prompt, max_tokens, schema, metrics)
         if status == 401 and not self.access_token:
             token = await self._token(rejected=token)
-            status, content = await self._chat(token, system, prompt, max_tokens, schema)
+            status, content = await self._chat(token, system, prompt, max_tokens, schema, metrics)
         if status == 429:
             raise ProviderError("Достигнут лимит запросов GigaChat. Повторите попытку позже.", 429)
         if status in {401, 403}:
@@ -178,42 +217,53 @@ class GigaChat:
         except ValueError as exc:
             raise InvalidCompletion("GigaChat вернул материал в неожиданном формате. Повторите запрос.") from exc
 
-    async def _chat(self, token: str, system: str, prompt: str, max_tokens: int, schema: dict) -> tuple[int, str]:
+    async def _chat(
+        self, token: str, system: str, prompt: str, max_tokens: int, schema: dict, metrics: CompletionMetrics,
+    ) -> tuple[int, str]:
         url = f"{self.base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {token}", "Accept": "text/event-stream"}
         payload = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-            "temperature": 0.25,
+            "temperature": self.temperature,
             "max_tokens": max_tokens,
             "stream": True,
         }
+        schema_key = None
         if self.native_schemas:
-            payload["response_format"] = {"type": "json_schema", "schema": _inference_schema(schema), "strict": True}
-        status, content = await self._stream(url, headers, payload)
-        if "response_format" in payload and status in {400, 422}:
+            compact = inference_schema(schema)
+            schema_key = sha256(json.dumps(compact, sort_keys=True).encode()).hexdigest()
+            if schema_key not in self.unsupported_schemas:
+                payload["response_format"] = {"type": "json_schema", "schema": compact, "strict": True}
+        status, content = await self._stream(url, headers, payload, metrics)
+        if schema_key is not None and "response_format" in payload and status in {400, 422}:
+            metrics.schema_fallback_status = status
             del payload["response_format"]
-            status, content = await self._stream(url, headers, payload)
+            status, content = await self._stream(url, headers, payload, metrics)
             if 200 <= status < 300:
-                self.native_schemas = False
+                if len(self.unsupported_schemas) >= 64:
+                    self.unsupported_schemas.pop()
+                self.unsupported_schemas.add(schema_key)
         return status, content
 
-    async def _stream(self, url: str, headers: dict, payload: dict) -> tuple[int, str]:
+    async def _stream(self, url: str, headers: dict, payload: dict, metrics: CompletionMetrics) -> tuple[int, str]:
         try:
             async with self.request_limit:
+                metrics.attempts += 1
                 async with self.client.stream("POST", url, headers=headers, json=payload) as response:
+                    metrics.status = response.status_code
                     if not response.is_success:
                         return response.status_code, ""
                     content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
                     if content_type != "text/event-stream":
                         logger.warning("GigaChat stream response is not SSE")
                         raise ProviderError("GigaChat вернул ответ в неожиданном формате. Повторите запрос.")
-                    return response.status_code, await self._read_stream(response)
+                    return response.status_code, await self._read_stream(response, metrics)
         except httpx.RequestError as exc:
             raise self._transport_error("stream", exc) from exc
 
     @staticmethod
-    async def _read_stream(response: httpx.Response) -> str:
+    async def _read_stream(response: httpx.Response, metrics: CompletionMetrics | None = None) -> str:
         chunks: list[str] = []
         event_lines: list[str] = []
         async for line in response.aiter_lines():
@@ -236,6 +286,16 @@ class GigaChat:
             try:
                 if "error" in event:
                     raise ProviderError("GigaChat сообщил об ошибке во время генерации. Повторите запрос.")
+                if metrics is not None:
+                    reported_model = event.get("model")
+                    if isinstance(reported_model, str) and re.fullmatch(r"[A-Za-z0-9._:+-]{1,100}", reported_model):
+                        metrics.reported_model = reported_model
+                    usage = event.get("usage")
+                    if isinstance(usage, dict):
+                        for key in ("prompt_tokens", "completion_tokens", "total_tokens", "precached_prompt_tokens"):
+                            value = usage.get(key)
+                            if type(value) is int and value >= 0:
+                                metrics.usage[key] = value
                 choices = event.get("choices", [])
                 if not choices:
                     continue

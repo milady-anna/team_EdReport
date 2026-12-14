@@ -6,7 +6,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py demo.py demo_bank.py demo_theory.py engine.py models.py provider.py .
+COPY app.py demo.py demo_bank.py demo_theory.py engine.py models.py provider.py model_registry.py yandex_provider.py references.py reflexive_tasks.py textbook_catalog.py lesson_guidance.py quality_review.py .
 
 USER 10001
 EXPOSE 8000

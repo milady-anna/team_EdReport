@@ -40,6 +40,29 @@ sudo journalctl -u razdatka-generation -n 50 --no-pager
 
 Для смены пароля сайта выполните `sudo htpasswd -B /etc/nginx/razdatka.htpasswd teacher`.
 
+## Подключение Yandex Cloud
+
+Обновите приложение по инструкции ниже, чтобы установить новую версию службы `razdatka-generation`. У API-ключа сервисного аккаунта должны быть области `yc.ai.models.viewer` и `yc.ai.foundationModels.execute`, а у аккаунта в каталоге должна быть роль `ai.languageModels.user`. [Настройка доступа к каталогу моделей](https://aistudio.yandex.ru/ru/docs/ai-studio/operations/models/get) · [Настройка доступа к генерации](https://aistudio.yandex.ru/ru/docs/ai-studio/operations/generation/completions-structured)
+
+```bash
+sudo test -e /etc/razdatka/yandex.env || sudo install -m 0600 /dev/null /etc/razdatka/yandex.env
+sudoedit /etc/razdatka/yandex.env
+```
+
+Добавьте в файл ключ и идентификатор каталога.
+
+```dotenv
+YANDEX_CLOUD_API_KEY=ВАШ_КЛЮЧ
+YANDEX_CLOUD_FOLDER_ID=ID_КАТАЛОГА
+```
+
+```bash
+sudo systemctl restart razdatka-generation
+curl -fsS http://127.0.0.1:8000/api/models
+```
+
+В блоке «Модели ИИ» появятся текстовые модели, доступные в каталоге. GigaChat остаётся вариантом по умолчанию. Чтобы назначить модель Yandex Cloud по умолчанию, добавьте `GENERATION_MODE=yandex` в `/etc/razdatka/yandex.env` и перезапустите службу.
+
 ## Обновление
 
 После `git push` выполните команды на сервере с тем же доменом.
@@ -52,4 +75,4 @@ npm --prefix frontend run build
 sudo bash deploy/install.sh razdatka.example.org
 ```
 
-Библиотека и история хранятся в `/var/lib/razdatka/gateway.sqlite3`, ключ в `/etc/razdatka/gigachat.key`, а пароль сайта в `/etc/nginx/razdatka.htpasswd`. Эти файлы хранятся отдельно от Git.
+Библиотека и история хранятся в `/var/lib/razdatka/gateway.sqlite3`. Ключи и пароль сайта хранятся отдельно от Git в `/etc/razdatka/gigachat.key`, `/etc/razdatka/yandex.env` и `/etc/nginx/razdatka.htpasswd`.

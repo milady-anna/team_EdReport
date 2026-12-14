@@ -3,7 +3,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from io import BytesIO
-from itertools import islice
 from os import getenv
 from pathlib import Path
 from typing import Annotated, Literal
@@ -16,7 +15,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Mm, Pt, RGBColor
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
@@ -24,6 +23,8 @@ from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import CondPageBreak, KeepTogether, LongTable, PageBreak, Paragraph, SimpleDocTemplate, TableStyle
+
+from typography import keep_words_together
 
 Kind = Literal["theory", "practice", "test", "independent"]
 Audience = Literal["students", "answers"]
@@ -42,6 +43,10 @@ MEDIA_TYPES = {
 }
 CHOICE_LABELS = "АБВГДЕЖЗИКЛМНОПРСТУФХЦЧШЩ"
 FONT_NAME = "Times New Roman"
+RULE_BORDER_COLOR = "BC4850"
+RULE_STYLE = "Правило"
+RULE_EXAMPLE_STYLE = "Пример к правилу"
+THEORY_SECTION_LIMIT = 60 * 12
 XML_CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
@@ -59,6 +64,17 @@ class Topic(BaseModel):
 class TheoryExample(BaseModel):
     text: Prompt
     explanation: Prompt = ""
+
+
+class TheoryRule(BaseModel):
+    text: Prompt
+    example: Prompt = ""
+    explanation: Prompt = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_legacy_text(cls, value):
+        return {"text": value} if isinstance(value, str) else value
 
 
 class TheoryTable(BaseModel):
@@ -80,7 +96,7 @@ class TheorySection(BaseModel):
     title: Title
     body: str = Field(default="", max_length=35_000)
     chapters: list[TheoryChapter] = Field(default_factory=list, max_length=8)
-    rules: list[Prompt] = Field(default_factory=list, max_length=20)
+    rules: list[TheoryRule] = Field(default_factory=list, max_length=20)
     examples: list[TheoryExample] = Field(default_factory=list, max_length=20)
     exceptions: list[Prompt] = Field(default_factory=list, max_length=20)
     tables: list[TheoryTable] = Field(default_factory=list, max_length=5)
@@ -108,7 +124,7 @@ class Work(BaseModel):
 
 class Material(BaseModel):
     title: Title
-    theory: list[TheorySection] = Field(max_length=100)
+    theory: list[TheorySection] = Field(max_length=THEORY_SECTION_LIMIT)
     practice: list[Task] = Field(max_length=30)
     works: list[Work] = Field(max_length=10)
 
@@ -124,6 +140,14 @@ class Block:
     style: str
     text: str = ""
     keep_next: bool | None = None
+
+
+@dataclass(frozen=True)
+class PracticeSupport:
+    title: str
+    rule: str
+    example: str
+    explanation: str
 
 
 @dataclass(frozen=True)
@@ -143,6 +167,8 @@ STYLES = {
     "Heading 1": Style(15, before=12, bold=True, keep_next=True),
     "Heading 2": Style(13, before=4, after=8, bold=True, keep_next=True),
     "Normal": Style(12),
+    RULE_STYLE: Style(12, before=12, after=10, bold=True, indent=8),
+    RULE_EXAMPLE_STYLE: Style(12, after=5, indent=16),
     "Номер задания": Style(13, before=12, after=4, bold=True, keep_next=True),
     "Условие задания": Style(12, after=5),
     "Метка задания": Style(12, before=3, after=3, bold=True, keep_next=True),
@@ -166,15 +192,27 @@ def theory_paragraphs(text: str) -> Iterator[Block]:
             yield Block("Normal", paragraph)
 
 
+def theory_rule_content(rule: TheoryRule) -> Iterator[Block]:
+    example = rule.example.strip()
+    yield Block(RULE_STYLE, rule.text, keep_next=bool(example))
+    if example:
+        explanation = rule.explanation.strip()
+        yield Block(RULE_EXAMPLE_STYLE, f"Пример. {example}", keep_next=bool(explanation))
+        if explanation:
+            yield Block("Пояснение", explanation)
+
+
 def theory_content(section: TheorySection) -> Iterator[Block | TheoryTable]:
     yield from theory_paragraphs(section.body)
     for chapter in section.chapters:
         if chapter.title.strip():
             yield Block("Heading 2", chapter.title)
         yield from theory_paragraphs(chapter.body)
-    if section.rules:
+    rules = [rule for rule in section.rules if rule.text.strip()]
+    if rules:
         yield Block("Heading 2", "Правила")
-        yield from (Block("List Bullet", rule) for rule in section.rules)
+        for rule in rules:
+            yield from theory_rule_content(rule)
     if section.examples:
         yield Block("Heading 2", "Разбор примеров")
         for example in section.examples:
@@ -197,17 +235,33 @@ def short_text(value: str, limit: int = 320) -> str:
     return plain[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
 
 
+def practice_support_items(sections: list[TheorySection]) -> Iterator[PracticeSupport]:
+    for section in sections:
+        rule = next((item for item in section.rules if item.text.strip()), None)
+        example = next((item for item in section.examples if item.text.strip()), None)
+        if rule is not None and rule.example.strip():
+            yield PracticeSupport(section.title, rule.text, rule.example, rule.explanation)
+        elif rule is not None or example is not None:
+            yield PracticeSupport(
+                section.title, rule.text if rule else "", example.text if example else "",
+                example.explanation if example else "",
+            )
+
+
 def practice_support(sections: list[TheorySection]) -> Iterator[Block]:
-    rules = list(islice((rule for section in sections for rule in section.rules if rule.strip()), 2))
-    example = next((item for section in sections for item in section.examples if item.text.strip()), None)
-    if rules or example:
-        yield Block("Heading 1", "Опора перед упражнениями")
-        yield from (Block("List Bullet", short_text(rule)) for rule in rules)
-        if example:
+    for index, support in enumerate(practice_support_items(sections)):
+        if index == 0:
+            yield Block("Heading 1", "Опора перед упражнениями")
+        yield Block("Heading 2", support.title)
+        if support.rule:
+            yield from theory_rule_content(TheoryRule(
+                text=support.rule, example=support.example, explanation=support.explanation,
+            ))
+        else:
             yield Block("Метка задания", "Пример")
-            yield Block("Пример задания", short_text(example.text))
-            if example.explanation.strip():
-                yield Block("Пояснение", short_text(example.explanation))
+            yield Block("Пример задания", support.example)
+            if support.explanation.strip():
+                yield Block("Пояснение", support.explanation)
 
 
 def format_task(blocks: list[Block]) -> Iterator[Block]:
@@ -224,7 +278,7 @@ def format_task(blocks: list[Block]) -> Iterator[Block]:
         yield from blocks
 
 
-def tasks_content(tasks: list[Task], audience: Audience, *, show_hints: bool = False) -> Iterator[Block]:
+def tasks_content(tasks: list[Task], audience: Audience) -> Iterator[Block]:
     for number, task in enumerate(tasks, start=1):
         blocks = [Block("Номер задания", f"Задание {number}")]
         if audience == "answers":
@@ -237,8 +291,6 @@ def tasks_content(tasks: list[Task], audience: Audience, *, show_hints: bool = F
         blocks.append(Block("Условие задания", task.prompt))
         if example := task.example.strip():
             blocks.extend((Block("Метка задания", "Пример"), Block("Пример задания", example)))
-        if show_hints and (hint := task.hint.strip()):
-            blocks.extend((Block("Метка задания", "Подсказка"), Block("Пример задания", hint)))
         options = task.options if task.type == "choice" else []
         if task.type == "boolean":
             options = ["Верно", "Неверно"]
@@ -299,7 +351,7 @@ def material_content(request: ExportRequest, audience: Audience) -> Iterator[Blo
         yield Block("Subtitle", metadata(request, title))
         if audience == "students":
             yield from practice_support(material.theory)
-        yield from tasks_content(material.practice, audience, show_hints=True)
+        yield from tasks_content(material.practice, audience)
     else:
         for work_number, work in enumerate(material.works, start=1):
             work_title = work.title.strip()
@@ -351,8 +403,10 @@ def docx_bytes(request: ExportRequest, audience: Audience) -> bytes:
         paragraph.space_before = Pt(spec.before)
         paragraph.left_indent = Pt(spec.indent)
         paragraph.keep_with_next = spec.keep_next
+        paragraph.widow_control = True
     for border in document.styles["Title"].element.xpath("./w:pPr/w:pBdr/w:bottom"):
         border.set(qn("w:val"), "nil")
+    document.styles[RULE_STYLE].paragraph_format.right_indent = Pt(STYLES[RULE_STYLE].indent)
 
     footer = section.footer.paragraphs[0]
     footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -377,7 +431,7 @@ def docx_bytes(request: ExportRequest, audience: Audience) -> bytes:
                     cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
                     paragraph = cell.paragraphs[0]
                     paragraph.style = "Шапка таблицы" if number == 0 else "Ячейка таблицы"
-                    paragraph.add_run(clean_text(value))
+                    paragraph.add_run(keep_words_together(clean_text(value)))
                     if number == 0:
                         shading = OxmlElement("w:shd")
                         shading.set(qn("w:fill"), "ECF1F4")
@@ -386,7 +440,16 @@ def docx_bytes(request: ExportRequest, audience: Audience) -> bytes:
         if block.style == "page_break":
             start_on_new_page = True
             continue
-        paragraph = document.add_paragraph(clean_text(block.text), style=block.style)
+        paragraph = document.add_paragraph(keep_words_together(clean_text(block.text)), style=block.style)
+        if block.style == RULE_STYLE:
+            borders = OxmlElement("w:pBdr")
+            for edge in ("top", "left", "bottom", "right", "between"):
+                border = OxmlElement(f"w:{edge}")
+                for attribute, value in (("val", "single"), ("sz", "10"), ("space", "5"), ("color", RULE_BORDER_COLOR)):
+                    border.set(qn(f"w:{attribute}"), value)
+                borders.append(border)
+            properties = paragraph._p.get_or_add_pPr()
+            properties.insert_element_before(borders, "w:shd", "w:tabs", "w:spacing", "w:ind", "w:jc", "w:rPr")
         if block.keep_next is not None:
             paragraph.paragraph_format.keep_with_next = block.keep_next
         if start_on_new_page:
@@ -415,6 +478,23 @@ def pdf_fonts() -> tuple[str, str]:
     raise RuntimeError("No Cyrillic TrueType font found. Install Liberation Serif or set PDF_REGULAR_FONT and PDF_BOLD_FONT.")
 
 
+def pdf_text(value: str, style: ParagraphStyle, width: float) -> str:
+    original = clean_text(value)
+    text = keep_words_together(original)
+    available = width - style.leftIndent - style.rightIndent
+
+    def fit_group(match: re.Match[str]) -> str:
+        group = match[0]
+        if "\u00a0" in group and pdfmetrics.stringWidth(group, style.fontName, style.fontSize) > available:
+            return original[match.start():match.end()]
+        return group
+
+    # Restore natural wrapping where a linked group cannot fit even on an empty line.
+    if "\u00a0" in text:
+        text = re.sub(r"(?:\S|[\u00a0\u202f])+", fit_group, text)
+    return escape(text).replace("\n", "<br/>")
+
+
 class KeepShortGroups(KeepTogether):
     def split(self, width, height):
         self.wrap(width, height)
@@ -437,19 +517,23 @@ def pdf_bytes(request: ExportRequest, audience: Audience) -> bytes:
         name: ParagraphStyle(
             name, fontName=bold if spec.bold else regular, fontSize=spec.size, leading=spec.size * 1.15,
             spaceAfter=spec.after, spaceBefore=spec.before, textColor="#4f4f4f" if spec.gray else "#222222",
-            keepWithNext=spec.keep_next, leftIndent=spec.indent,
+            keepWithNext=spec.keep_next, leftIndent=spec.indent, allowWidows=0, allowOrphans=0,
         )
         for name, spec in STYLES.items()
     }
+    styles[RULE_STYLE].rightIndent = STYLES[RULE_STYLE].indent
+    styles[RULE_STYLE].borderPadding = 5
+    styles[RULE_STYLE].borderWidth = 1.25
+    styles[RULE_STYLE].borderColor = colors.HexColor(f"#{RULE_BORDER_COLOR}")
+    text_width = sheet.width - 12  # Default frame padding on both sides.
     story = []
     for block in material_content(request, audience):
         if isinstance(block, TheoryTable):
-            values = [
-                [Paragraph(escape(clean_text(value)).replace("\n", "<br/>"), styles["Шапка таблицы" if i == 0 else "Ячейка таблицы"])
-                 for value in row]
-                for i, row in enumerate(block.values())
-            ]
-            width = (sheet.width - 12) / len(block.headers)
+            width = text_width / len(block.headers)
+            values = []
+            for number, row in enumerate(block.values()):
+                style = styles["Шапка таблицы" if number == 0 else "Ячейка таблицы"]
+                values.append([Paragraph(pdf_text(value, style, width - 12), style) for value in row])
             table = LongTable(values, colWidths=[width] * len(block.headers), repeatRows=1, splitInRow=1)
             table.setStyle(TableStyle([
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#ecf1f4")),
@@ -462,8 +546,9 @@ def pdf_bytes(request: ExportRequest, audience: Audience) -> bytes:
         elif block.style == "page_break":
             story.append(PageBreak())
         else:
-            text = escape(clean_text(block.text)).replace("\n", "<br/>")
-            paragraph = Paragraph(text, styles[block.style], bulletText="•" if block.style == "List Bullet" else None)
+            style = styles[block.style]
+            paragraph = Paragraph(pdf_text(block.text, style, text_width), style,
+                                  bulletText="•" if block.style == "List Bullet" else None)
             if block.keep_next is not None:
                 paragraph.keepWithNext = block.keep_next
             story.append(paragraph)

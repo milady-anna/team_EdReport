@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { formatDate, kinds, type Project, type Statistics } from '../../entities/material';
 import { api } from '../../entities/material/api';
 import { ErrorNotice, message, Spinner } from '../../shared/ui';
+import { keepWordsTogether } from '../../shared/ui/typography';
 
 export function LibraryPage({ navigate, refreshKey }: { navigate: (path: string) => void; refreshKey: number }) {
   const [projects, setProjects] = useState<Project[] | null>(null);
@@ -22,7 +23,7 @@ export function LibraryPage({ navigate, refreshKey }: { navigate: (path: string)
       <ErrorNotice error={error}/>
       {!projects && !error && <div className="empty-library"><Spinner/> Загружаем список…</div>}
       {projects?.length === 0 && <div className="empty-library"><FileText size={28}/><strong>Здесь появятся ваши материалы</strong><button className="button secondary" onClick={() => navigate('studio')}>Создать материал <ArrowRight size={16}/></button></div>}
-      {projects?.map((project) => <button className="library-row" key={project.id} onClick={() => navigate(`material/${project.id}`)}><span className="mini-icon"><FileText size={19}/></span><span><strong>{project.material.title}</strong><small>{kinds[project.settings.kind].label} · {project.settings.grade} класс · {formatDate(project.updated_at)}</small></span><ArrowRight size={18}/></button>)}
+      {projects?.map((project) => <button className="library-row" key={project.id} onClick={() => navigate(`material/${project.id}`)}><span className="mini-icon"><FileText size={19}/></span><span><strong>{keepWordsTogether(project.material.title)}</strong><small>{kinds[project.settings.kind].label} · {project.settings.grade} класс · {formatDate(project.updated_at)}</small></span><ArrowRight size={18}/></button>)}
     </div>
   </>;
 }

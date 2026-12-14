@@ -36,8 +36,8 @@ def import_file(file: Annotated[UploadFile, File()], grade: Annotated[int | None
 @app.post("/export/{audience}/{format}")
 def export_file(audience: Audience, format: Format, request: ExportRequest):
     kind, material = request.settings.kind, request.material
-    if format == "pptx" and (kind != "theory" or audience != "students"):
-        raise HTTPException(422, "Презентация доступна для теории.")
+    if format == "pptx" and (kind not in {"theory", "practice"} or audience != "students"):
+        raise HTTPException(422, "PPTX доступен для учебных материалов по теории и практике.")
     if kind == "theory" and audience == "answers":
         raise HTTPException(422, "Лист ответов доступен для материалов с заданиями.")
     if kind == "theory" and not material.theory or kind == "practice" and not material.practice:

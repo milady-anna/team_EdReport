@@ -1,0 +1,87 @@
+.material-feedback h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: .85rem;
+  font-weight: 670;
+  letter-spacing: -.01em;
+}
+
+.feedback-form {
+  display: grid;
+  gap: 8px;
+  margin-top: 11px;
+}
+
+.feedback-score legend {
+  padding: 0;
+  margin-bottom: 6px;
+  font-size: .76rem;
+  font-weight: 630;
+}
+
+.feedback-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.feedback-option {
+  display: flex;
+  position: relative;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--text);
+  font-size: .77rem;
+  font-weight: 660;
+  text-align: center;
+  cursor: pointer;
+}
+
+.feedback-option input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.feedback-option:has(input:checked) {
+  border-color: var(--purple);
+  background: var(--purple);
+  color: #fff;
+}
+
+.feedback-option:not(:has(input:checked, input:disabled)):hover {
+  border-color: var(--accent-line);
+  background: var(--lilac);
+}
+
+.feedback-option:has(input:focus-visible) {
+  outline: 2px solid var(--purple);
+  outline-offset: 3px;
+}
+
+.feedback-option:has(input:disabled) { cursor: wait; }
+
+.feedback-comment { font-size: .77rem; }
+.feedback-comment small { color: var(--muted); font-size: .69rem; font-weight: 450; }
+.feedback-comment textarea { min-height: 68px; }
+.feedback-submit { justify-self: start; }
+
+.feedback-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: .76rem;
+  line-height: 1.4;
+}
+
+.feedback-status svg { width: 15px; height: 15px; }
+.feedback-saved { color: var(--green); font-weight: 650; }

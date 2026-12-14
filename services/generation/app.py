@@ -1,60 +1,27 @@
-import logging
-import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 import demo
 import engine
-from models import GenerateBatchRequest, GenerateBatchResponse, GenerateRequest, GenerateResponse, LegacyGenerateBatchRequest, MaterialEntry, ReviseRequest
-from provider import AuthorizationFileError, GigaChat, ProviderError, configured, load_authorization
-
-
-logger = logging.getLogger(__name__)
-
-
-def generation_mode(requested: str | None = None, authorization: tuple[str, str] | None = None) -> str:
-    requested = (requested if requested is not None else os.getenv("GENERATION_MODE", "auto")).strip().lower()
-    if requested == "demo":
-        return "demo"
-    if requested in {"auto", "gigachat"} and configured(authorization):
-        return "gigachat"
-    return "unconfigured"
+from model_registry import ModelRegistry, generation_mode
+from models import (
+    GenerateBatchRequest, GenerateBatchResponse, GenerateRequest, GenerateResponse, LegacyGenerateBatchRequest,
+    MaterialEntry, ModelCatalog, ReviseRequest, SuggestSubtopicsRequest, SuggestSubtopicsResponse,
+)
+from provider import ProviderError
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    requested = os.getenv("GENERATION_MODE", "auto").strip().lower()
-    app.state.mode = "unconfigured"
-    app.state.chat = None
-    app.state.generation_issue = None
-    try:
-        authorization = load_authorization() if requested in {"auto", "gigachat"} else ("", "")
-        app.state.mode = generation_mode(requested, authorization)
-        if app.state.mode == "gigachat":
-            app.state.chat = GigaChat(authorization)
-        elif requested == "gigachat":
-            logger.warning("GigaChat production mode requires authorization settings")
-            app.state.generation_issue = "Для режима GigaChat укажите ключ авторизации или токен доступа на сервере."
-        elif requested == "auto":
-            app.state.generation_issue = "Генерация недоступна. Настройте ключ GigaChat или явно включите деморежим."
-        elif requested != "demo":
-            logger.warning("Invalid generation mode")
-            app.state.generation_issue = "Укажите GENERATION_MODE=gigachat, auto или demo на сервере."
-    except AuthorizationFileError as exc:
-        logger.warning("GigaChat authorization file is unavailable or invalid")
-        app.state.generation_issue = str(exc)
-    except (OSError, ValueError, ImportError) as exc:
-        logger.warning("GigaChat client initialization failed: %s", type(exc).__name__)
-        app.state.mode = "unconfigured"
-        app.state.generation_issue = "Не удалось настроить подключение к GigaChat. Проверьте сертификат и параметры подключения."
+    registry = ModelRegistry.from_env()
+    app.state.registry = registry
     try:
         yield
     finally:
-        if app.state.chat:
-            await app.state.chat.close()
+        await registry.close()
 
 
 app = FastAPI(title="Генерация учебных материалов", lifespan=lifespan)
@@ -76,43 +43,83 @@ async def invalid_input(_request: Request, exc: RequestValidationError):
 
 @app.get("/health")
 async def health(request: Request):
-    if request.app.state.generation_issue:
+    registry = _registry(request)
+    if registry.mode == "unconfigured":
         return JSONResponse(
             status_code=503,
-            content={"status": "degraded", "mode": request.app.state.mode, "detail": request.app.state.generation_issue},
+            content={"status": "degraded", "mode": registry.mode, "detail": registry.unconfigured_message()},
         )
-    return {"status": "ok", "mode": request.app.state.mode}
+    return {"status": "ok", "mode": registry.mode}
 
 
-def _chat(request: Request) -> GigaChat:
-    if not request.app.state.chat:
-        raise HTTPException(503, request.app.state.generation_issue)
-    return request.app.state.chat
+def _registry(request: Request) -> ModelRegistry:
+    return request.app.state.registry
+
+
+@app.get("/models", response_model=ModelCatalog)
+async def list_models(request: Request):
+    return await _registry(request).catalog()
+
+
+def _check_demo_scope(requests: list[GenerateRequest]) -> None:
+    if any(item.settings.model_id is not None for item in requests):
+        raise ProviderError("Выбор модели доступен после подключения ИИ на сервере.", 422)
+    if any(topic.subtopics for item in requests for topic in item.topics):
+        raise ProviderError("Для генерации по выбранным подтемам подключите модель ИИ.", 503)
+
+
+@app.post("/textbook-subtopics", response_model=SuggestSubtopicsResponse | None)
+async def textbook_subtopics(data: SuggestSubtopicsRequest):
+    return engine.direct_textbook_subtopics(data.topic)
+
+
+@app.post("/subtopics", response_model=SuggestSubtopicsResponse)
+async def suggest_subtopics(data: SuggestSubtopicsRequest, request: Request):
+    if suggestions := engine.direct_textbook_subtopics(data.topic):
+        return suggestions
+    registry = _registry(request)
+    if registry.mode == "demo":
+        raise ProviderError("Для подбора подтем подключите модель ИИ.", 503)
+    selected = await registry.resolve()
+    suggestions = await engine.suggest_subtopics(selected.chat, data.topic)
+    return suggestions.model_copy(update={"origin": selected.info.provider})
 
 
 @app.post("/generate", response_model=GenerateResponse)
 async def generate(data: GenerateRequest, request: Request):
-    if request.app.state.mode == "demo":
+    registry = _registry(request)
+    if registry.mode == "demo":
+        _check_demo_scope([data])
         return GenerateResponse(material=demo.generate(data), mode="demo")
-    return GenerateResponse(material=await engine.generate(_chat(request), data), mode="gigachat")
+    selected = await registry.resolve(data.settings.model_id)
+    material = await engine.generate(selected.chat, data)
+    return GenerateResponse(material=material, mode=selected.info.provider, model=selected.info)
 
 
 @app.post("/generate-batch", response_model=GenerateBatchResponse)
 async def generate_batch(data: GenerateBatchRequest | LegacyGenerateBatchRequest, request: Request):
     requests = data.requests()
-    mode = request.app.state.mode
-    if mode == "demo":
+    registry = _registry(request)
+    if registry.mode == "demo":
+        _check_demo_scope(requests)
         materials = demo.generate_materials(requests)
-    else:
-        materials = await engine.generate_materials(_chat(request), requests)
-    return GenerateBatchResponse(
-        mode=mode,
-        materials=[MaterialEntry(kind=entry.settings.kind, material=material) for entry, material in zip(requests, materials, strict=True)],
-    )
+        return GenerateBatchResponse(mode="demo", materials=[
+            MaterialEntry(kind=entry.settings.kind, material=material) for entry, material in zip(requests, materials, strict=True)
+        ])
+    selected = [await registry.resolve(entry.settings.model_id) for entry in requests]
+    materials = await engine.generate_routed_materials([(item.chat, entry) for item, entry in zip(selected, requests, strict=True)])
+    return GenerateBatchResponse(mode=selected[0].info.provider, materials=[
+        MaterialEntry(kind=entry.settings.kind, material=material, mode=item.info.provider, model=item.info)
+        for entry, item, material in zip(requests, selected, materials, strict=True)
+    ])
 
 
 @app.post("/revise", response_model=GenerateResponse)
 async def revise(data: ReviseRequest, request: Request):
-    if request.app.state.mode == "demo":
+    registry = _registry(request)
+    if registry.mode == "demo":
+        _check_demo_scope([data])
         return GenerateResponse(material=demo.revise(data), mode="demo")
-    return GenerateResponse(material=await engine.revise(_chat(request), data), mode="gigachat")
+    selected = await registry.resolve(data.settings.model_id)
+    material = await engine.revise(selected.chat, data)
+    return GenerateResponse(material=material, mode=selected.info.provider, model=selected.info)

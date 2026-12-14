@@ -1,9 +1,12 @@
 import { BookOpen, Check, ChevronDown, Download, Eye, FileDown, FileText, History, Pencil, Save, Sparkles } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { formatDate, isAssessment, kinds, taskTypes, type Audience, type FileFormat, type Material, type Mode, type Project, type Task, type Version } from '../../entities/material';
+import { type ReactNode, useEffect, useState } from 'react';
+import { asTheoryRule, formatDate, isAssessment, kinds, taskTypes, type Audience, type FileFormat, type Kind, type Material, type Mode, type Project, type QualityReview, type Task, type TheorySection, type Version } from '../../entities/material';
 import { api } from '../../entities/material/api';
+import { SourceReferences } from '../../entities/material/source-references';
 import { Dialog, ErrorNotice, message, Spinner } from '../../shared/ui';
-import { PracticeGuide, TheoryFields, TheoryTopics, TheoryView } from './theory';
+import { keepWordsTogether } from '../../shared/ui/typography';
+import { MaterialFeedbackPanel } from './feedback';
+import { PracticeGuide, PracticeGuideFields, TheoryFields, TheoryTopics, TheoryView } from './theory';
 
 function TaskItem({ task, index, mode, practice, onChange }: { task: Task; index: number; mode: 'preview' | 'edit' | 'answers'; practice: boolean; onChange: (task: Task) => void }) {
   const choices = task.type === 'boolean' ? ['Верно', 'Неверно'] : [...new Set(task.options.map((option) => option.trim()).filter(Boolean))];
@@ -20,24 +23,47 @@ function TaskItem({ task, index, mode, practice, onChange }: { task: Task; index
         <option value="" disabled>Выберите правильный ответ</option>{choices.map((choice) => <option key={choice}>{choice}</option>)}
       </select> : <textarea rows={2} value={task.answer} onChange={(event) => onChange({ ...task, answer: event.target.value })}/>}</label>
       <label>Пояснение к ответу<textarea rows={2} value={task.explanation} onChange={(event) => onChange({ ...task, explanation: event.target.value })}/></label>
-    </div> : mode === 'answers' ? <><p className="task-prompt"><strong>{task.answer}</strong></p>{task.explanation && <p className="task-explanation">{task.explanation}</p>}</> : <>
-      <p className="task-prompt"><strong>{task.prompt}</strong></p>
-      {task.example && <div className="task-example"><strong>Пример</strong><p>{task.example}</p></div>}
-      {displayedOptions.length > 0 && <div className="task-option-block"><strong>Варианты ответа</strong><ol className="task-options">{displayedOptions.map((option, i) => <li key={i}>{option}</li>)}</ol></div>}
-      {practice && task.hint && <details className="task-hint"><summary>Подсказка</summary><p>{task.hint}</p></details>}
+    </div> : mode === 'answers' ? <><p className="task-prompt"><strong>{keepWordsTogether(task.answer)}</strong></p>{task.explanation && <p className="task-explanation">{keepWordsTogether(task.explanation)}</p>}</> : <>
+      <p className="task-prompt"><strong>{keepWordsTogether(task.prompt)}</strong></p>
+      {task.example && <div className="task-example"><strong>Пример</strong><p>{keepWordsTogether(task.example)}</p></div>}
+      {displayedOptions.length > 0 && <div className="task-option-block"><strong>Варианты ответа</strong><ol className="task-options">{displayedOptions.map((option, i) => <li key={i}>{keepWordsTogether(option)}</li>)}</ol></div>}
+      {practice && task.hint && <details className="task-hint"><summary>Подсказка</summary><p>{keepWordsTogether(task.hint)}</p></details>}
       {displayedOptions.length === 0 && <div className={task.type === 'extended' ? 'answer-line long' : 'answer-line'} aria-hidden="true"/>}
     </>}
   </div></article>;
 }
 
-function ExportCard({ theory, busy, onDownload }: { theory: boolean; busy: string; onDownload: (audience: Audience, format: FileFormat) => void }) {
-  const formats: FileFormat[] = theory ? ['docx', 'pdf', 'pptx'] : ['docx', 'pdf'];
+function ExportCard({ kind, busy, onDownload, children }: {
+  kind: Kind; busy: string; onDownload: (audience: Audience, format: FileFormat) => void; children?: ReactNode;
+}) {
+  const theory = kind === 'theory';
+  const practice = kind === 'practice';
+  const audiences: Audience[] = theory ? ['students'] : ['students', 'answers'];
   return <aside className="panel export-panel"><div className="panel-heading compact"><span className="heading-icon"><Download size={20}/></span><div><h2>Скачать материалы</h2><p>Для урока и печати</p></div></div>
-    {(theory ? ['students'] as const : ['students', 'answers'] as const).map((audience) => <div className="export-group" key={audience}>
-      <div className="export-group-title"><span className={`mini-icon ${audience === 'answers' ? 'success' : ''}`}><FileText size={17}/></span><div><strong>{audience === 'students' ? (theory ? 'Теория' : 'Лист для учеников') : 'Лист ответов'}</strong><small>{audience === 'students' ? 'Учебный материал' : 'Для преподавателя'}</small></div></div>
-      <div className="export-buttons">{formats.map((format) => <button className="button secondary" key={format} disabled={Boolean(busy)} onClick={() => onDownload(audience, format)}>{busy === `${audience}-${format}` ? <Spinner/> : <FileDown size={16}/>} {format.toUpperCase()}</button>)}</div>
-    </div>)}
+    {audiences.map((audience) => {
+      const formats: FileFormat[] = ['docx', 'pdf'];
+      if (audience === 'students' && (theory || practice)) formats.push('pptx');
+      return <div className="export-group" key={audience}>
+        <div className="export-group-title"><span className={`mini-icon ${audience === 'answers' ? 'success' : ''}`}><FileText size={17}/></span><div><strong>{audience === 'students' ? (theory ? 'Теория' : 'Лист для учеников') : 'Лист ответов'}</strong><small>{audience === 'students' ? 'Учебный материал' : 'Для преподавателя'}</small></div></div>
+        <div className="export-buttons">{formats.map((format) => <button className="button secondary" key={format} disabled={Boolean(busy)} onClick={() => onDownload(audience, format)}>{busy === `${audience}-${format}` ? <Spinner/> : <FileDown size={16}/>} {format.toUpperCase()}</button>)}</div>
+        {practice && audience === 'students' && <p className="field-hint">В режиме показа PPTX подсказки и ответы открываются по кнопке.</p>}
+      </div>;
+    })}
+    {children}
   </aside>;
+}
+
+function ReviewSummary({ review }: { review: QualityReview }) {
+  return <details className="material-basis" open={Boolean(review.issues.length || review.partial)}>
+    <summary>{review.issues.length ? `Отчёт о проверке · замечаний ${review.issues.length}` : 'Отчёт о проверке'}</summary>
+    <ul>
+      {review.checked_sections > 0 && <li>Проверено разделов — {review.checked_sections}</li>}
+      {review.checked_tasks > 0 && <li>Проверено заданий — {review.checked_tasks}</li>}
+      {review.corrected > 0 && <li>Внесено исправлений — {review.corrected}</li>}
+      {review.partial && <li>Проверена часть материала</li>}
+    </ul>
+    {!!review.issues.length && <ul aria-label="Замечания к материалу">{review.issues.map((issue, index) => <li key={index}>{keepWordsTogether(issue)}</li>)}</ul>}
+  </details>;
 }
 
 export function MaterialEditor({ project, generationMode, onProject, onAiUsed, onExported, onDirty }: {
@@ -58,10 +84,11 @@ export function MaterialEditor({ project, generationMode, onProject, onAiUsed, o
   const practice = project.settings.kind === 'practice';
   const assessment = isAssessment(project.settings.kind);
   const material = mode === 'edit' ? draft : project.material;
+  const focusedTopics = project.topics.filter((topic) => topic.subtopics?.length);
+  const sources = material.sources ?? [];
   const work = material.works[workIndex];
   const variant = work?.variants[variantIndex];
   const tasks = assessment ? variant?.tasks ?? [] : material.practice;
-
   useEffect(() => { onDirty(dirty); return () => onDirty(false); }, [dirty, onDirty]);
   useEffect(() => {
     if (!dirty) return;
@@ -79,6 +106,10 @@ export function MaterialEditor({ project, generationMode, onProject, onAiUsed, o
     });
   }
 
+  function updateTheory(index: number, section: TheorySection) {
+    setDraft((current) => ({ ...current, theory: current.theory.map((row, i) => i === index ? section : row) }));
+  }
+
   function commit(value: Project) { onProject(value); setDraft(value.material); setWorkIndex(0); setVariantIndex(0); }
 
   async function save(): Promise<Project> {
@@ -89,7 +120,9 @@ export function MaterialEditor({ project, generationMode, onProject, onAiUsed, o
       theory: draft.theory.map((section) => ({
         ...section,
         chapters: section.chapters?.filter((chapter) => chapter.title.trim() || chapter.body.trim()),
-        rules: section.rules?.map((rule) => rule.trim()).filter(Boolean),
+        rules: section.rules?.map(asTheoryRule).map(({ text, example, explanation }) => ({
+          text: text.trim(), example: example.trim(), explanation: explanation.trim(),
+        })).filter(({ text, example, explanation }) => text || example || explanation),
         exceptions: section.exceptions?.map((item) => item.trim()).filter(Boolean),
         examples: section.examples?.filter((item) => item.text.trim() || item.explanation.trim()),
       })),
@@ -125,7 +158,15 @@ export function MaterialEditor({ project, generationMode, onProject, onAiUsed, o
   return <>
     <div className="studio-grid editor-grid">
       <section className="panel editor-panel" aria-labelledby="editor-title">
-        <div className="panel-heading"><span className="heading-icon"><BookOpen size={22}/></span><div><h2 id="editor-title">Редактор материала</h2><p>{kinds[project.settings.kind].label} · Русский язык · {project.settings.grade} класс</p></div></div>
+        <div className="panel-heading"><span className="heading-icon"><BookOpen size={22}/></span><div><h2 id="editor-title">Редактор материала</h2><p>{kinds[project.settings.kind].label} · Русский язык · {project.settings.grade} класс{project.model?.label && <> · {keepWordsTogether(project.model.label)}</>}</p></div></div>
+        {!!(focusedTopics.length || sources.length) && <details className="material-basis">
+          <summary>{focusedTopics.length && sources.length ? 'Подтемы и источники' : focusedTopics.length ? 'Выбранные подтемы' : 'Источники материала'}</summary>
+          {!!focusedTopics.length && <ul>{focusedTopics.map((topic) => <li key={topic.id}><strong>{keepWordsTogether(topic.title)}</strong><ul>
+            {topic.subtopics?.map((item) => <li key={item.id}>{item.textbook && <span className="subtopic-locator">§ {item.textbook.locator}</span>}{keepWordsTogether(item.title)}</li>)}
+          </ul></li>)}</ul>}
+          {!!sources.length && <SourceReferences sources={sources}/>}
+        </details>}
+        {!dirty && project.material.quality_review && <ReviewSummary review={project.material.quality_review}/>}
         <div className="editor-toolbar">
           <div className="tabs" aria-label="Режим просмотра">
             <button type="button" className={mode === 'preview' ? 'active' : ''} disabled={Boolean(busy)} onClick={() => setMode('preview')}><Eye size={16}/> <span>Предпросмотр</span></button>
@@ -139,15 +180,16 @@ export function MaterialEditor({ project, generationMode, onProject, onAiUsed, o
         </div>
         {dirty && mode !== 'edit' && <p className="field-hint">Предпросмотр показывает сохранённую версию. Сохраните правки, чтобы обновить его.</p>}
         <fieldset disabled={Boolean(busy)} className="editor-sheet">
-          {mode === 'edit' ? <label className="edit-title">Название материала<input value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })}/></label> : <h3>{material.title}</h3>}
+          {mode === 'edit' ? <label className="edit-title">Название материала<input value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })}/></label> : <h3>{keepWordsTogether(material.title)}</h3>}
           {assessment && <div className="variant-controls">
             {material.works.length > 1 && <label>Работа<select value={workIndex} onChange={(event) => { setWorkIndex(Number(event.target.value)); setVariantIndex(0); }}>{material.works.map((item, index) => <option value={index} key={index}>{item.title}</option>)}</select></label>}
             {work && <label>Вариант<select value={variantIndex} onChange={(event) => setVariantIndex(Number(event.target.value))}>{work.variants.map((item, index) => <option value={index} key={index}>{item.title}</option>)}</select></label>}
           </div>}
           {practice && mode === 'preview' && <PracticeGuide sections={material.theory}/>}
+          {practice && mode === 'edit' && <PracticeGuideFields sections={draft.theory} savedSections={project.material.theory} onChange={updateTheory}/>}
           {theory && mode === 'preview' && <TheoryTopics sections={material.theory}/>}
           {theory ? material.theory.map((section, index) => mode === 'edit'
-            ? <TheoryFields key={index} section={section} onChange={(value) => setDraft({ ...draft, theory: draft.theory.map((row, i) => i === index ? value : row) })}/>
+            ? <TheoryFields key={index} section={section} onChange={(value) => updateTheory(index, value)}/>
             : <TheoryView key={index} section={section} index={index}/>)
             : tasks.map((task, index) => <TaskItem key={index} task={task} index={index} mode={mode} practice={practice} onChange={(value) => updateTask(index, value)}/>)}
         </fieldset>
@@ -158,9 +200,11 @@ export function MaterialEditor({ project, generationMode, onProject, onAiUsed, o
           <button className="button primary" disabled={!dirty || Boolean(busy)} onClick={() => void run('save', async () => { await save(); setMode('preview'); setStatus('Правки сохранены.'); })}>{busy === 'save' ? <Spinner/> : <Save size={17}/>} Сохранить правки</button>
         </div>
       </section>
-      <ExportCard theory={theory} busy={busy} onDownload={(audience, format) => void exportFile(audience, format)} />
+      <ExportCard kind={project.settings.kind} busy={busy} onDownload={(audience, format) => void exportFile(audience, format)}>
+        <MaterialFeedbackPanel key={`${project.id}:${project.revision}`} materialId={project.id} revision={project.revision} dirty={dirty}/>
+      </ExportCard>
     </div>
-    {dialog === 'ai' && <Dialog title={generationMode === 'demo' ? 'Правка в деморежиме' : 'Поправить с GigaChat'} onClose={() => { if (!busy) { setDialog(null); setError(''); } }}>
+    {dialog === 'ai' && <Dialog title={generationMode === 'demo' ? 'Правка в деморежиме' : 'Поправить с ИИ'} onClose={() => { if (!busy) { setDialog(null); setError(''); } }}>
       <form className="dialog-body" onSubmit={(event) => { event.preventDefault(); void run('ai', async () => {
         const current = await save();
         try { commit(await api.revise(project.id, instruction.trim(), current.revision)); } finally { onAiUsed(); }

@@ -5,17 +5,19 @@ import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
+from time import time
 from typing import Annotated, Literal, TypeVar
 from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from models import (
     APIModel,
+    ApproveTheoryRequest,
     BatchGenerateRequest,
     DailyUsage,
     GeneratedBatch,
@@ -25,6 +27,10 @@ from models import (
     Kind,
     LegacyBatchGenerateRequest,
     Material,
+    MaterialFeedback,
+    MaterialFeedbackRequest,
+    ModelCatalog,
+    ModelInfo,
     Mode,
     Program,
     ProgramImport,
@@ -34,6 +40,8 @@ from models import (
     RevisionRequest,
     Settings,
     Statistics,
+    SubtopicDiscovery,
+    TheoryApproval,
     Topic,
     UpdateRequest,
     Version,
@@ -46,7 +54,13 @@ GENERATION_URL = os.getenv("GENERATION_URL", "http://127.0.0.1:8002").rstrip("/"
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 DAILY_LIMIT = max(1, int(os.getenv("DAILY_LIMIT", "20")))
 DAILY_PEER_LIMIT = max(DAILY_LIMIT, int(os.getenv("DAILY_PEER_LIMIT", str(DAILY_LIMIT * 10))))
+DAILY_SUBTOPIC_LIMIT = max(1, int(os.getenv("DAILY_SUBTOPIC_LIMIT", "60")))
+DAILY_SUBTOPIC_PEER_LIMIT = max(
+    DAILY_SUBTOPIC_LIMIT, int(os.getenv("DAILY_SUBTOPIC_PEER_LIMIT", str(DAILY_SUBTOPIC_LIMIT * 10)))
+)
 GENERATION_TIMEOUT = float(os.getenv("GENERATION_TIMEOUT", "1800"))
+SUBTOPIC_TIMEOUT = 120
+SUBTOPIC_CLAIM_SECONDS = SUBTOPIC_TIMEOUT + 60
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
 SESSION_COOKIE = "handout_session"
 SESSION_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -179,8 +193,17 @@ async def load_generated(
     owner = session_owner(request)
     peer = peer_key(request)
     day = current_day()
-    if not database.reserve_usage(owner, peer, day, DAILY_LIMIT, DAILY_PEER_LIMIT):
-        raise HTTPException(429, "Дневной лимит ИИ исчерпан. Он обновится в полночь по Москве.")
+    if operation == "subtopics":
+        owner, peer = f"subtopic:{owner}", f"subtopic:{peer}"
+        limit, peer_limit = DAILY_SUBTOPIC_LIMIT, DAILY_SUBTOPIC_PEER_LIMIT
+        timeout = SUBTOPIC_TIMEOUT
+        quota_error = "Дневной лимит подбора подтем исчерпан. Он обновится в полночь по Москве."
+    else:
+        limit, peer_limit = DAILY_LIMIT, DAILY_PEER_LIMIT
+        timeout = GENERATION_TIMEOUT
+        quota_error = "Дневной лимит ИИ исчерпан. Он обновится в полночь по Москве."
+    if not database.reserve_usage(owner, peer, day, limit, peer_limit):
+        raise HTTPException(429, quota_error)
     try:
         response = await call_service(
             request,
@@ -188,7 +211,7 @@ async def load_generated(
             f"{GENERATION_URL}/{operation}",
             unavailable="Сервис генерации сейчас недоступен. Повторите попытку позже.",
             json=payload,
-            timeout=httpx.Timeout(GENERATION_TIMEOUT, connect=5),
+            timeout=httpx.Timeout(timeout, connect=5),
         )
     except HTTPException as exc:
         if exc.status_code in {400, 413, 415, 422, 503}:
@@ -223,11 +246,48 @@ def require_program(owner: str, program_id: str) -> Program:
     return program
 
 
-def select_program_topics(program: Program, settings: Settings) -> list[Topic]:
+def select_program_topics(owner: str, program: Program, settings: Settings) -> list[Topic]:
     available = {topic.id: topic for topic in program.topics if topic.grade == settings.grade}
     if any(topic_id not in available for topic_id in settings.topic_ids):
         raise HTTPException(422, "Выберите темы из программы для указанного класса.")
-    return [available[topic_id] for topic_id in settings.topic_ids]
+    topics = []
+    for topic_id in settings.topic_ids:
+        topic = available[topic_id]
+        selected_ids = settings.subtopic_ids.get(topic_id, [])
+        if not selected_ids:
+            topics.append(topic)
+            continue
+        discoveries = database.get_subtopic_history(owner, program.id, topic_id)
+        if not discoveries:
+            raise HTTPException(422, f"Сначала подберите подтемы для темы «{topic.title}».")
+        by_id = {subtopic.id: subtopic for discovery in discoveries for subtopic in discovery.subtopics}
+        if any(subtopic_id not in by_id for subtopic_id in selected_ids):
+            raise HTTPException(422, f"Выберите подтемы из списка для темы «{topic.title}».")
+        topics.append(topic.model_copy(update={"subtopics": [by_id[subtopic_id] for subtopic_id in selected_ids]}))
+    scope_count = sum(max(1, len(topic.subtopics)) for topic in topics)
+    if settings.kind != "theory" and settings.task_count < scope_count:
+        raise HTTPException(422, f"Для выбранных тем и подтем укажите не меньше {scope_count} заданий.")
+    return topics
+
+
+def generation_payload(owner: str, program_id: str, settings: Settings, topics: list[Topic]) -> dict:
+    payload = {
+        "settings": settings.model_dump(mode="json", exclude_none=True),
+        "topics": [topic.model_dump(mode="json") for topic in topics],
+    }
+    if approved := database.approved_rules(owner, program_id, topics):
+        payload["approved_rules"] = approved
+    return payload
+
+
+def generation_settings(settings: Settings, mode: Mode, model: ModelInfo | None) -> Settings:
+    if model is not None and model.provider != mode:
+        raise HTTPException(502, "Сервис генерации вернул несовместимые данные о модели.")
+    if settings.model_id is not None and (model is None or settings.model_id != model.id):
+        raise HTTPException(502, "Сервис генерации вернул результат для другой модели.")
+    if model is not None:
+        return settings.model_copy(update={"model_id": model.id})
+    return settings
 
 
 def new_project(
@@ -238,12 +298,13 @@ def new_project(
     mode: Mode,
     *,
     batch_id: str | None = None,
+    model: ModelInfo | None = None,
 ) -> Project:
     now = datetime.now(timezone.utc).isoformat()
     return Project(
         id=uuid4().hex,
         program_id=program_id,
-        settings=settings,
+        settings=generation_settings(settings, mode, model),
         topics=topics,
         material=material,
         mode=mode,
@@ -251,6 +312,7 @@ def new_project(
         created_at=now,
         updated_at=now,
         batch_id=batch_id,
+        model=model,
     )
 
 
@@ -266,9 +328,21 @@ async def health(request: Request):
         mode = response.json().get("mode") if response.is_success else None
     except (httpx.RequestError, ValueError, AttributeError):
         mode = None
-    if mode in {"demo", "gigachat", "unconfigured"}:
+    if mode in {"demo", "gigachat", "yandex", "unconfigured"}:
         return {"status": "ok", "mode": mode}
     return {"status": "degraded", "mode": "unconfigured"}
+
+
+@app.get("/api/models", response_model=ModelCatalog)
+async def list_models(request: Request):
+    response = await call_service(
+        request,
+        "GET",
+        f"{GENERATION_URL}/models",
+        unavailable="Список моделей сейчас недоступен. Повторите попытку позже.",
+        timeout=httpx.Timeout(15, connect=5),
+    )
+    return validate_service_response(response, ModelCatalog)
 
 
 @app.get("/api/usage", response_model=DailyUsage)
@@ -330,6 +404,53 @@ async def upload_program(
     return database.add_program(session_owner(request), validate_service_response(response, ProgramImport))
 
 
+@app.post("/api/programs/{program_id}/topics/{topic_id}/subtopics", response_model=SubtopicDiscovery)
+async def discover_subtopics(request: Request, program_id: str, topic_id: str):
+    owner = session_owner(request)
+    program = require_program(owner, program_id)
+    topic = next((topic for topic in program.topics if topic.id == topic_id), None)
+    if topic is None:
+        raise HTTPException(404, "Тема не найдена в программе.")
+
+    cache_key = (owner, program.id, topic.id)
+    cached = database.get_subtopics(*cache_key)
+    if cached is not None:
+        return cached
+
+    claim_id = uuid4().hex
+    now = time()
+    if not database.claim_subtopics(*cache_key, claim_id, now, now + SUBTOPIC_CLAIM_SECONDS):
+        cached = database.get_subtopics(*cache_key)
+        if cached is not None:
+            return cached
+        raise HTTPException(409, "Подтемы уже подбираются. Повторите запрос немного позже.")
+
+    try:
+        payload = {"topic": topic.model_dump(mode="json")}
+        response = await call_service(
+            request,
+            "POST",
+            f"{GENERATION_URL}/textbook-subtopics",
+            unavailable="Сервис подбора параграфов сейчас недоступен. Повторите попытку позже.",
+            json=payload,
+            timeout=httpx.Timeout(5.0, connect=3.0),
+        )
+        if response.content.strip() == b"null":
+            result = await load_generated(request, "subtopics", payload, SubtopicDiscovery)
+        else:
+            result = validate_service_response(response, SubtopicDiscovery)
+            if result.origin != "textbook":
+                raise HTTPException(502, "Сервис подбора параграфов вернул данные в неподдерживаемом формате.")
+        if database.save_subtopics(*cache_key, claim_id, result):
+            return result
+        cached = database.get_subtopics(*cache_key)
+        if cached is not None:
+            return cached
+        raise HTTPException(409, "Подтемы ещё подбираются. Повторите запрос немного позже.")
+    finally:
+        database.release_subtopic_claim(*cache_key, claim_id)
+
+
 @app.get("/api/materials", response_model=list[Project])
 def get_materials(request: Request):
     return database.get_materials(session_owner(request))
@@ -340,21 +461,69 @@ def get_material(request: Request, material_id: str):
     return require_project(session_owner(request), material_id)
 
 
+@app.get("/api/materials/{material_id}/feedback", response_model=MaterialFeedback | None)
+def get_material_feedback(request: Request, material_id: str):
+    owner = session_owner(request)
+    project = require_project(owner, material_id)
+    return database.get_material_feedback(owner, material_id, project.revision)
+
+
+@app.put("/api/materials/{material_id}/feedback", response_model=MaterialFeedback)
+def save_material_feedback(request: Request, material_id: str, payload: MaterialFeedbackRequest):
+    owner = session_owner(request)
+    project = require_project(owner, material_id, payload.revision)
+    return database.save_material_feedback(owner, project, payload)
+
+
+@app.get("/api/materials/{material_id}/approved-theory", response_model=TheoryApproval | None)
+def get_theory_approval(request: Request, material_id: str):
+    owner = session_owner(request)
+    require_project(owner, material_id)
+    return database.get_theory_approval(owner, material_id)
+
+
+@app.put("/api/materials/{material_id}/approved-theory", response_model=TheoryApproval)
+def approve_theory(request: Request, material_id: str, payload: ApproveTheoryRequest):
+    owner = session_owner(request)
+    project = require_project(owner, material_id, payload.revision)
+    if project.settings.kind != "theory" or not project.material.theory:
+        raise HTTPException(422, "В банк можно добавить готовую теорию.")
+    try:
+        return database.approve_theory(owner, project)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.delete("/api/materials/{material_id}/approved-theory", status_code=204)
+def withdraw_theory(request: Request, material_id: str, revision: Annotated[int, Query(ge=1)]):
+    owner = session_owner(request)
+    require_project(owner, material_id)
+    database.withdraw_theory(owner, material_id, revision)
+    return Response(status_code=204)
+
+
+@app.get("/api/approved-theory/corpus")
+def download_approved_corpus(request: Request):
+    if not (corpus := database.approved_corpus(session_owner(request))):
+        raise HTTPException(404, "Сначала добавьте проверенную теорию в банк.")
+    return StreamingResponse(
+        corpus, media_type="application/x-ndjson",
+        headers={"Content-Disposition": 'attachment; filename="approved-theory.jsonl"'},
+    )
+
+
 @app.post("/api/materials", response_model=Project, status_code=201)
 async def create_material(request: Request, payload: GenerateRequest):
     owner = session_owner(request)
     settings = payload.settings
-    topics = select_program_topics(require_program(owner, payload.program_id), settings)
+    topics = select_program_topics(owner, require_program(owner, payload.program_id), settings)
     generated = await load_generated(
         request,
         "generate",
-        {
-            "settings": settings.model_dump(mode="json"),
-            "topics": [topic.model_dump(mode="json") for topic in topics],
-        },
+        generation_payload(owner, payload.program_id, settings, topics),
         GeneratedMaterial,
     )
-    project = new_project(payload.program_id, settings, topics, generated.material, generated.mode)
+    project = new_project(payload.program_id, settings, topics, generated.material, generated.mode, model=generated.model)
     database.add_material(owner, project)
     return project
 
@@ -367,7 +536,7 @@ async def create_material_batch(
     owner = session_owner(request)
     program = require_program(owner, payload.program_id)
     selections = [
-        (settings, select_program_topics(program, settings))
+        (settings, select_program_topics(owner, program, settings))
         for settings in payload.selections()
     ]
     generated = await load_generated(
@@ -375,20 +544,17 @@ async def create_material_batch(
         "generate-batch",
         {
             "materials": [
-                {
-                    "settings": settings.model_dump(mode="json"),
-                    "topics": [topic.model_dump(mode="json") for topic in topics],
-                }
+                generation_payload(owner, program.id, settings, topics)
                 for settings, topics in selections
             ],
         },
         GeneratedBatch,
     )
-    materials = {item.kind: item.material for item in generated.materials}
+    materials = {item.kind: item for item in generated.materials}
     if (
         len(materials) != len(generated.materials)
         or set(materials) != {settings.kind for settings, _ in selections}
-        or any(not has_material_content(kind, material) for kind, material in materials.items())
+        or any(not has_material_content(kind, item.material) for kind, item in materials.items())
     ):
         raise HTTPException(502, "Сервис генерации вернул неполный комплект.")
     batch_id = uuid4().hex
@@ -397,9 +563,10 @@ async def create_material_batch(
             program.id,
             settings,
             topics,
-            materials[settings.kind],
-            generated.mode,
+            materials[settings.kind].material,
+            materials[settings.kind].mode or generated.mode,
             batch_id=batch_id,
+            model=materials[settings.kind].model,
         )
         for settings, topics in selections
     ]
@@ -418,29 +585,39 @@ def get_related_materials(request: Request, material_id: str):
 def update_material(request: Request, material_id: str, payload: UpdateRequest):
     owner = session_owner(request)
     project = require_project(owner, material_id, payload.revision)
-    if not has_material_content(project.settings.kind, payload.material):
+    material = payload.material.model_copy(update={
+        "sources": project.material.sources, "quality_review": project.material.quality_review,
+    })
+    if not has_material_content(project.settings.kind, material):
         raise HTTPException(422, "Добавьте содержание в материал перед сохранением.")
-    if project.material == payload.material:
+    if project.material == material:
         return project
-    return database.update_material(owner, project, payload.material)
+    return database.update_material(owner, project, material.model_copy(update={"quality_review": None}))
 
 
 @app.post("/api/materials/{material_id}/revise", response_model=Project)
 async def revise_material(request: Request, material_id: str, payload: RevisionRequest):
     owner = session_owner(request)
     project = require_project(owner, material_id, payload.revision)
+    settings = project.settings
+    if project.model is not None:
+        settings = settings.model_copy(update={"model_id": project.model.id})
     generated = await load_generated(
         request,
         "revise",
         {
-            "settings": project.settings.model_dump(mode="json"),
-            "topics": [topic.model_dump(mode="json") for topic in project.topics],
-            "material": project.material.model_dump(mode="json"),
+            **generation_payload(owner, project.program_id, settings, project.topics),
+            "material": project.material.model_dump(mode="json", exclude={"quality_review"}),
             "instruction": payload.instruction,
         },
         GeneratedMaterial,
     )
-    return database.update_material(owner, project.model_copy(update={"mode": generated.mode}), generated.material)
+    revised = project.model_copy(update={
+        "settings": generation_settings(settings, generated.mode, generated.model),
+        "mode": generated.mode,
+        "model": generated.model,
+    })
+    return database.update_material(owner, revised, generated.material)
 
 
 @app.get("/api/materials/{material_id}/versions", response_model=list[Version])
@@ -459,7 +636,12 @@ def restore_material(request: Request, material_id: str, payload: RestoreRequest
         raise HTTPException(404, "Версия материала не найдена.")
     if source.revision == project.revision:
         return project
-    return database.update_material(owner, project, source.material)
+    restored = project.model_copy(update={
+        "settings": project.settings.model_copy(update={"model_id": source.model.id if source.model else None}),
+        "mode": source.mode or project.mode,
+        "model": source.model,
+    })
+    return database.update_material(owner, restored, source.material)
 
 
 @app.get("/api/materials/{material_id}/export/{audience}/{file_format}")
@@ -471,14 +653,16 @@ async def export_material(
 ):
     owner = session_owner(request)
     project = require_project(owner, material_id)
-    if file_format == "pptx" and (project.settings.kind != "theory" or audience != "students"):
-        raise HTTPException(422, "Презентация доступна для теории.")
+    if file_format == "pptx" and (project.settings.kind not in {"theory", "practice"} or audience != "students"):
+        raise HTTPException(422, "PPTX доступен для учебных материалов по теории и практике.")
     response = await call_service(
         request,
         "POST",
         f"{DOCUMENTS_URL}/export/{audience}/{file_format}",
         unavailable="Не удалось подготовить файл. Повторите попытку позже.",
-        json=project.model_dump(mode="json", include={"settings", "topics", "material"}),
+        json=project.model_dump(mode="json", include={"settings", "topics", "material"}, exclude={
+            "material": {"quality_review"}, "settings": {"model_id"},
+        }),
     )
     signature, media_type = {
         "docx": (b"PK", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),

@@ -1,10 +1,49 @@
+import json
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from models import Material, Program, ProgramImport, Project, RelatedProject, Statistics, Version
+from models import (
+    Material, MaterialFeedback, MaterialFeedbackRequest, Program, ProgramImport, Project, RelatedProject,
+    Statistics, SubtopicDiscovery, TheoryApproval, TheoryBlock, Topic, Version,
+)
+
+
+SUBTOPIC_DISCOVERY_VERSION = 3
+APPROVED_RULES_PER_TOPIC = 8
+APPROVED_RULES_PER_REQUEST = 24
+APPROVED_CONTEXT_CHARS = 6000
+CORPUS_INSTRUCTION = "Подготовь для урока русского языка проверенный раздел теории по указанной теме. Верни раздел в JSON."
+
+
+def approved_scope(topic: Topic) -> str:
+    return json.dumps(sorted(subtopic.id for subtopic in topic.subtopics), separators=(",", ":"))
+
+
+def approved_subtopic_key(topic: Topic) -> str:
+    # Keep one key per approved section in the existing bank, including flat lessons.
+    return json.dumps([topic.id, topic.subtopics[0].id], separators=(",", ":"))
+
+
+def approval_sections(project: Project) -> list[tuple[str, Topic, TheoryBlock]]:
+    sections = project.material.theory
+    if len(sections) == len(project.topics):
+        return [(topic.id, topic, section) for topic, section in zip(project.topics, sections, strict=True)]
+
+    scopes = []
+    for topic in project.topics:
+        if len(topic.subtopics) < 2:
+            scopes.append((topic.id, topic))
+            continue
+        for subtopic in topic.subtopics:
+            scoped = topic.model_copy(update={"subtopics": [subtopic]})
+            scopes.append((approved_subtopic_key(scoped), scoped))
+    if len(sections) != len(scopes):
+        raise ValueError("Для банка нужен раздел теории по каждой выбранной теме или подтеме.")
+    return [(key, topic, section) for (key, topic), section in zip(scopes, sections, strict=True)]
 
 
 class RevisionConflict(Exception):
@@ -41,6 +80,27 @@ class Database:
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS one_sample_per_owner
                     ON programs (owner) WHERE sample = 1;
+                CREATE TABLE IF NOT EXISTS program_subtopics (
+                    owner TEXT NOT NULL,
+                    program_id TEXT NOT NULL,
+                    topic_id TEXT NOT NULL,
+                    body TEXT,
+                    claim_id TEXT,
+                    claim_until REAL,
+                    PRIMARY KEY (owner, program_id, topic_id),
+                    FOREIGN KEY (owner, program_id) REFERENCES programs (owner, id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS program_subtopic_discoveries (
+                    owner TEXT NOT NULL,
+                    program_id TEXT NOT NULL,
+                    topic_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    body TEXT,
+                    claim_id TEXT,
+                    claim_until REAL,
+                    PRIMARY KEY (owner, program_id, topic_id, version),
+                    FOREIGN KEY (owner, program_id) REFERENCES programs (owner, id) ON DELETE CASCADE
+                );
                 CREATE TABLE IF NOT EXISTS materials (
                     owner TEXT NOT NULL,
                     id TEXT NOT NULL,
@@ -67,6 +127,35 @@ class Database:
                     body TEXT NOT NULL,
                     PRIMARY KEY (owner, material_id, revision)
                 );
+                CREATE TABLE IF NOT EXISTS material_feedback (
+                    owner TEXT NOT NULL,
+                    material_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL CHECK (revision >= 1),
+                    rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+                    comment TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (owner, material_id, revision),
+                    FOREIGN KEY (owner, material_id) REFERENCES materials (owner, id) ON DELETE CASCADE,
+                    FOREIGN KEY (owner, material_id, revision) REFERENCES versions (owner, material_id, revision) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS approved_theory (
+                    owner TEXT NOT NULL,
+                    material_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    program_id TEXT NOT NULL,
+                    grade INTEGER NOT NULL,
+                    topic_id TEXT NOT NULL,
+                    subtopic_ids TEXT NOT NULL,
+                    approved_at TEXT NOT NULL,
+                    context TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    PRIMARY KEY (owner, material_id, topic_id),
+                    FOREIGN KEY (owner, material_id) REFERENCES materials (owner, id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS approved_theory_by_scope
+                    ON approved_theory (owner, program_id, grade, topic_id, subtopic_ids, approved_at DESC);
                 CREATE TABLE IF NOT EXISTS usage (
                     owner TEXT NOT NULL,
                     day TEXT NOT NULL,
@@ -118,6 +207,72 @@ class Database:
                 "SELECT body FROM programs WHERE owner = ? AND sample = 1", (owner,)
             ).fetchone()
             return Program.model_validate_json(row["body"])
+
+    def get_subtopics(self, owner: str, program_id: str, topic_id: str) -> SubtopicDiscovery | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT body FROM program_subtopic_discoveries
+                WHERE owner = ? AND program_id = ? AND topic_id = ? AND version = ? AND body IS NOT NULL
+                """,
+                (owner, program_id, topic_id, SUBTOPIC_DISCOVERY_VERSION),
+            ).fetchone()
+        return SubtopicDiscovery.model_validate_json(row["body"]) if row else None
+
+    def get_subtopic_history(self, owner: str, program_id: str, topic_id: str) -> list[SubtopicDiscovery]:
+        # Older discoveries can still be selected in existing projects and drafts.
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT body, version FROM program_subtopic_discoveries
+                WHERE owner = ? AND program_id = ? AND topic_id = ? AND body IS NOT NULL
+                UNION ALL
+                SELECT body, 1 AS version FROM program_subtopics
+                WHERE owner = ? AND program_id = ? AND topic_id = ? AND body IS NOT NULL
+                ORDER BY version
+                """,
+                (owner, program_id, topic_id, owner, program_id, topic_id),
+            ).fetchall()
+        return [SubtopicDiscovery.model_validate_json(row["body"]) for row in rows]
+
+    def claim_subtopics(
+        self, owner: str, program_id: str, topic_id: str, claim_id: str, now: float, claim_until: float
+    ) -> bool:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                INSERT INTO program_subtopic_discoveries (owner, program_id, topic_id, version, claim_id, claim_until)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (owner, program_id, topic_id, version) DO UPDATE SET
+                    claim_id = excluded.claim_id, claim_until = excluded.claim_until
+                WHERE program_subtopic_discoveries.body IS NULL AND program_subtopic_discoveries.claim_until <= ?
+                """,
+                (owner, program_id, topic_id, SUBTOPIC_DISCOVERY_VERSION, claim_id, claim_until, now),
+            )
+        return bool(row.rowcount)
+
+    def save_subtopics(
+        self, owner: str, program_id: str, topic_id: str, claim_id: str, result: SubtopicDiscovery
+    ) -> bool:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                UPDATE program_subtopic_discoveries SET body = ?, claim_id = NULL, claim_until = NULL
+                WHERE owner = ? AND program_id = ? AND topic_id = ? AND version = ? AND claim_id = ?
+                """,
+                (result.model_dump_json(), owner, program_id, topic_id, SUBTOPIC_DISCOVERY_VERSION, claim_id),
+            )
+        return bool(row.rowcount)
+
+    def release_subtopic_claim(self, owner: str, program_id: str, topic_id: str, claim_id: str):
+        with self.connect() as connection:
+            connection.execute(
+                """
+                DELETE FROM program_subtopic_discoveries
+                WHERE owner = ? AND program_id = ? AND topic_id = ? AND version = ? AND claim_id = ?
+                """,
+                (owner, program_id, topic_id, SUBTOPIC_DISCOVERY_VERSION, claim_id),
+            )
 
     def get_materials(self, owner: str) -> list[Project]:
         with self.connect() as connection:
@@ -201,7 +356,8 @@ class Database:
     @staticmethod
     def insert_version(connection: sqlite3.Connection, owner: str, project: Project):
         version = Version(
-            revision=project.revision, updated_at=project.updated_at, material=project.material
+            revision=project.revision, updated_at=project.updated_at, material=project.material,
+            mode=project.mode, model=project.model,
         )
         connection.execute(
             "INSERT INTO versions (owner, material_id, revision, body) VALUES (?, ?, ?, ?)",
@@ -223,6 +379,152 @@ class Database:
                 (owner, material_id, revision),
             ).fetchone()
         return Version.model_validate_json(row["body"]) if row else None
+
+    def get_material_feedback(self, owner: str, material_id: str, revision: int) -> MaterialFeedback | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT revision, rating, comment, updated_at FROM material_feedback
+                WHERE owner = ? AND material_id = ? AND revision = ?
+                """,
+                (owner, material_id, revision),
+            ).fetchone()
+        return MaterialFeedback.model_validate(dict(row)) if row else None
+
+    def save_material_feedback(
+        self, owner: str, project: Project, feedback: MaterialFeedbackRequest,
+    ) -> MaterialFeedback:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                "SELECT revision FROM materials WHERE owner = ? AND id = ?", (owner, project.id),
+            ).fetchone()
+            if not current or current["revision"] != feedback.revision or project.revision != feedback.revision:
+                raise RevisionConflict
+            row = connection.execute(
+                """
+                INSERT INTO material_feedback (owner, material_id, revision, rating, comment, mode, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (owner, material_id, revision) DO UPDATE SET
+                    updated_at = CASE WHEN rating != excluded.rating OR comment != excluded.comment
+                        THEN excluded.updated_at ELSE updated_at END,
+                    rating = excluded.rating, comment = excluded.comment
+                RETURNING revision, rating, comment, updated_at
+                """,
+                (owner, project.id, feedback.revision, feedback.rating, feedback.comment, project.mode, now, now),
+            ).fetchone()
+        return MaterialFeedback.model_validate(dict(row))
+
+    def get_theory_approval(self, owner: str, material_id: str) -> TheoryApproval | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT MAX(revision) AS revision, COUNT(*) AS sections FROM approved_theory WHERE owner = ? AND material_id = ?",
+                (owner, material_id),
+            ).fetchone()
+        return TheoryApproval(revision=row["revision"], sections=row["sections"]) if row["sections"] else None
+
+    def approve_theory(self, owner: str, project: Project) -> TheoryApproval:
+        approved_at = datetime.now(timezone.utc).isoformat()
+        rows = [
+            (
+                owner, project.id, project.revision, project.program_id, topic.grade, key, approved_scope(topic), approved_at,
+                json.dumps(
+                    {"grade": topic.grade, "topic": topic.title, "subtopics": [item.title for item in topic.subtopics]},
+                    ensure_ascii=False,
+                ),
+                section.model_dump_json(),
+            )
+            for key, topic, section in approval_sections(project)
+        ]
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                "SELECT revision FROM materials WHERE owner = ? AND id = ?", (owner, project.id)
+            ).fetchone()
+            if not current or current["revision"] != project.revision:
+                raise RevisionConflict
+            connection.execute(
+                "DELETE FROM approved_theory WHERE owner = ? AND material_id = ? AND revision != ?",
+                (owner, project.id, project.revision),
+            )
+            connection.executemany(
+                """
+                INSERT INTO approved_theory (owner, material_id, revision, program_id, grade, topic_id, subtopic_ids, approved_at, context, body)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (owner, material_id, topic_id) DO UPDATE SET
+                    revision = excluded.revision, approved_at = excluded.approved_at,
+                    context = excluded.context, body = excluded.body
+                WHERE approved_theory.revision != excluded.revision
+                """,
+                rows,
+            )
+        return TheoryApproval(revision=project.revision, sections=len(rows))
+
+    def withdraw_theory(self, owner: str, material_id: str, revision: int):
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            newer = connection.execute(
+                "SELECT 1 FROM approved_theory WHERE owner = ? AND material_id = ? AND revision != ? LIMIT 1",
+                (owner, material_id, revision),
+            ).fetchone()
+            if newer:
+                raise RevisionConflict
+            connection.execute(
+                "DELETE FROM approved_theory WHERE owner = ? AND material_id = ? AND revision = ?",
+                (owner, material_id, revision),
+            )
+
+    def approved_rules(self, owner: str, program_id: str, topics: list[Topic]) -> dict[str, list[dict[str, str]]]:
+        result: dict[str, list[dict[str, str]]] = {}
+        rule_budget, char_budget = APPROVED_RULES_PER_REQUEST, APPROVED_CONTEXT_CHARS
+        with self.connect() as connection:
+            for topic in topics:
+                if not rule_budget or not char_budget:
+                    break
+                subtopic_key = approved_subtopic_key(topic) if len(topic.subtopics) == 1 else topic.id
+                rows = connection.execute(
+                    """
+                    SELECT body FROM approved_theory
+                    WHERE owner = ? AND program_id = ? AND grade = ? AND topic_id IN (?, ?) AND subtopic_ids = ?
+                    ORDER BY approved_at DESC, material_id LIMIT ?
+                    """,
+                    (owner, program_id, topic.grade, topic.id, subtopic_key, approved_scope(topic), APPROVED_RULES_PER_TOPIC),
+                )
+                rules = []
+                seen = set()
+                for row in rows:
+                    for rule in TheoryBlock.model_validate_json(row["body"]).rules:
+                        key = (" ".join(rule.text.casefold().split()), " ".join(rule.example.casefold().split()))
+                        size = len(rule.text) + len(rule.example) + len(rule.explanation)
+                        if rule.example and key not in seen and size <= char_budget:
+                            rules.append(rule.model_dump())
+                            seen.add(key)
+                            rule_budget -= 1
+                            char_budget -= size
+                        if not rule_budget or len(rules) == APPROVED_RULES_PER_TOPIC:
+                            break
+                    if not rule_budget or len(rules) == APPROVED_RULES_PER_TOPIC:
+                        break
+                if rules:
+                    result[topic.id] = rules
+        return result
+
+    def approved_corpus(self, owner: str) -> Iterator[str] | None:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT context, body FROM approved_theory WHERE owner = ? ORDER BY approved_at, material_id, topic_id",
+                (owner,),
+            ).fetchall()
+        if not rows:
+            return None
+        return (
+            json.dumps(
+                {"instruction": CORPUS_INSTRUCTION, "input": row["context"], "output": row["body"]},
+                ensure_ascii=False, separators=(",", ":"),
+            ) + "\n"
+            for row in rows
+        )
 
     @staticmethod
     def count_usage(connection: sqlite3.Connection, key: str, day: str) -> int:

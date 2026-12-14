@@ -1,4 +1,4 @@
-import '@fontsource-variable/manrope';
+import '@fontsource-variable/onest';
 import './styles.css';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -76,7 +76,7 @@ function App() {
   const currentProject = project?.id === projectId ? project : null;
   return <Workspace page={library ? 'library' : 'studio'} onNavigate={navigate} onHelp={() => setHelp(true)} mode={mode} usage={usage} menu={menu} setMenu={setMenu}>
     {startupError && <div className="startup-error"><ErrorNotice error={startupError}/><button className="button secondary" onClick={() => { setStartupError(''); setConnectionAttempt((value) => value + 1); }}>Повторить подключение</button></div>}
-    {library ? ready && mode ? <LibraryPage navigate={navigate} refreshKey={refreshKey}/> : !startupError && <div className="panel loading-state"><Spinner/> Подключаемся…</div> : <StudioPage key={studioKey} programs={programs} onProgram={addProgram} project={currentProject} projectId={projectId} onProject={updateProject} openProject={openProject} openRelated={(id) => navigate(`material/${id}`)} loadingProject={Boolean(projectId && !currentProject && !projectError)} projectError={projectError} mode={mode} onHelp={() => setHelp(true)} onUsage={updateUsage} onExported={() => setRefreshKey((key) => key + 1)} onDirty={onDirty} confirmLeave={confirmLeave}/>}
+    {library ? ready && mode ? <LibraryPage navigate={navigate} refreshKey={refreshKey}/> : !startupError && <div className="panel loading-state"><Spinner/> Подключаемся…</div> : <StudioPage key={studioKey} programs={programs} onProgram={addProgram} project={currentProject} projectId={projectId} onProject={updateProject} openProject={openProject} openRelated={(id) => navigate(`material/${id}`)} loadingProject={Boolean(projectId && !currentProject && !projectError)} projectError={projectError} mode={mode} onUsage={updateUsage} onExported={() => setRefreshKey((key) => key + 1)} onDirty={onDirty} confirmLeave={confirmLeave}/>}
     {help && <HelpDialog onClose={() => setHelp(false)}/>}
   </Workspace>;
 }

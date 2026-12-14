@@ -4,7 +4,7 @@ from demo_bank import LESSONS, Example, Lesson
 from demo_theory import LESSONS as DETAILED_LESSONS
 from models import (
     ASSESSMENT_KINDS, PRACTICE_LIMIT, Difficulty, GenerateRequest, Material, ReviseRequest,
-    Task, TaskType, TheoryBlock, TheoryExample, TheoryTable, Topic, Variant, Work,
+    Task, TaskType, TheoryBlock, TheoryExample, TheoryRule, TheoryTable, Topic, Variant, Work,
     broad_language_topic, material_title, practice_schedule, task_schedule, work_title,
 )
 from provider import ProviderError
@@ -100,11 +100,12 @@ def _theory(topic: Topic, detailed: bool = False) -> TheoryBlock:
     lesson = _lesson(topic)
     if lesson:
         cases = lesson.examples
+        rule_example = _worked_example(cases[0])
         return TheoryBlock(
             title=topic.title,
             body=f"{lesson.rule}\n\n{lesson.reminder}" if detailed else DEMO_EXPLANATIONS[lesson.markers[0]],
-            rules=re.split(r"(?<=[.!?])\s+(?=[А-ЯЁ])", lesson.rule),
-            examples=[_worked_example(case) for case in cases[:3]],
+            rules=[TheoryRule(text=lesson.rule, example=rule_example.text, explanation=rule_example.explanation)],
+            examples=[_worked_example(case) for case in cases[1:3]],
             exceptions=[lesson.reminder],
             tables=[TheoryTable(title="Как применить правило", headers=["Пример", "Ответ", "Объяснение"], rows=[
                 [_worked_example(case).text, case.key, case.reason] for case in cases[3:6]
@@ -272,7 +273,8 @@ def revise(request: ReviseRequest) -> Material:
                 block.body = block.body.split("\n\n", 1)[0]
             elif re.search(r"добав|ещ[её]", text) and lesson:
                 examples = (_worked_example(case) for case in lesson.examples)
-                additional = next((example for example in examples if example not in block.examples), None)
+                seen = {point.example for point in block.rules} | {example.text for example in block.examples}
+                additional = next((example for example in examples if example.text not in seen), None)
                 if additional and len(block.examples) < 12:
                     block.examples.append(additional)
             else:
