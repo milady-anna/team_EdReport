@@ -18,6 +18,8 @@ from provider import CompletionProvider, ProviderError
 
 logger = logging.getLogger(__name__)
 REVIEW_TIMEOUT = 55
+LESSON_REVIEW_OUTPUT_TOKENS = 6_000
+TASK_REVIEW_OUTPUT_TOKENS = 7_800
 LESSON_CHAR_LIMIT = 14_000
 TASK_CHAR_LIMIT = 10_000
 MAX_TASKS = 8
@@ -354,7 +356,7 @@ async def review_lesson(
     })
     try:
         raw = await asyncio.wait_for(chat.complete(
-            REVIEW_SYSTEM, f"{LESSON_REVIEW}\n{prompt}", 3_000, LessonFindings.model_json_schema(),
+            REVIEW_SYSTEM, f"{LESSON_REVIEW}\n{prompt}", LESSON_REVIEW_OUTPUT_TOKENS, LessonFindings.model_json_schema(),
         ), timeout=REVIEW_TIMEOUT)
         result = LessonFindings.model_validate(raw)
     except (ProviderError, ValidationError, TimeoutError) as exc:
@@ -512,7 +514,7 @@ async def review_tasks(
     prompt = _json({"grade": grade, "topics": [_scope_summary(topic) for topic in topics[:12]], "tasks": list(submitted.values())})
     try:
         raw = await asyncio.wait_for(chat.complete(
-            REVIEW_SYSTEM, f"{TASK_REVIEW}\n{prompt}", 3_900, TaskSolutions.model_json_schema(),
+            REVIEW_SYSTEM, f"{TASK_REVIEW}\n{prompt}", TASK_REVIEW_OUTPUT_TOKENS, TaskSolutions.model_json_schema(),
         ), timeout=REVIEW_TIMEOUT)
         result = TaskSolutions.model_validate(raw)
     except (ProviderError, ValidationError, TimeoutError) as exc:

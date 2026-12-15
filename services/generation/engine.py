@@ -3,8 +3,9 @@ import json
 import logging
 import os
 import re
+from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Annotated, TypeVar
 from unicodedata import normalize
@@ -85,10 +86,12 @@ extended: попроси обосновать один ответ. В answer д�
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
-ASSESSMENT_CHUNK = 15
 REVISION_CHUNK = 12
 MATERIAL_OUTPUT_TOKENS = 10_752
 SECTION_OUTPUT_TOKENS = 4_608
+TASK_GENERATION_ATTEMPTS = 4
+TASK_GENERATION_CONCURRENCY = 6
+TASK_HISTORY_LIMIT = 12
 QUALITY_THEORY_LIMIT = 8
 QUALITY_TASK_LIMIT = 16
 QUALITY_TASK_BATCH = 8
@@ -199,7 +202,7 @@ class ReferenceLessonPlan(ReferenceReviewPlan):
 
 
 class TaskPayload(Model):
-    tasks: list[Task]
+    tasks: Annotated[list[Task], Field(min_length=1, max_length=1)]
 
 
 class SubtopicPayload(Model):
@@ -489,7 +492,35 @@ def _check_task(task: Task) -> None:
 
 
 def _task_signature(task: Task) -> tuple[str, str]:
-    return (" ".join(task.prompt.casefold().split()), " ".join(task.example.casefold().split()))
+    return (
+        " ".join(normalize("NFC", task.prompt).casefold().split()),
+        " ".join(normalize("NFC", task.example).casefold().split()),
+    )
+
+
+class GeneratedTasks:
+    def __init__(self) -> None:
+        self.slots = asyncio.Semaphore(TASK_GENERATION_CONCURRENCY)
+        self.accepted: dict[tuple[str, str], Task] = {}
+        self.recent: dict[str, deque[Task]] = {}
+
+    def accept(self, task: Task, scope: str) -> Task:
+        signature = _task_signature(task)
+        if signature in self.accepted:
+            duplicate = _json({"prompt": task.prompt[:180], "example": task.example[:180]})
+            raise ValueError(f"Задание {duplicate} уже есть в комплекте. Используй другой вопрос и новый языковой пример.")
+        self.accepted[signature] = task
+        self.recent.setdefault(scope, deque(maxlen=TASK_HISTORY_LIMIT)).append(task)
+        return task
+
+    def update(self, original: Task, revised: Task) -> bool:
+        before, after = _task_signature(original), _task_signature(revised)
+        if before != after:
+            if after in self.accepted:
+                return False
+            del self.accepted[before]
+        self.accepted[after] = revised
+        return True
 
 
 PRACTICE_HINTS: dict[TaskType, str] = {
@@ -547,35 +578,26 @@ def _check_pronunciation_task(task: Task, position: int) -> None:
         raise ValueError(f"Ответ или пояснение к заданию {position} должны показывать [ца] либо явно объяснять одинаковое звучание.")
 
 
-def _decode_tasks(data: dict, expected: list[TaskType], previous: list[Task], practice: bool, plan: list[dict] | None = None) -> list[Task]:
+def _decode_task(data: dict, plan: dict, position: int, practice: bool) -> Task:
     raw_tasks = data.get("tasks")
-    if isinstance(raw_tasks, list):
-        data = {**data, "tasks": [
-            {**task, "options": []}
-            if isinstance(task, dict) and task.get("type") in ("short", "fill", "extended")
-            and isinstance(task.get("prompt"), str)
-            and not re.search(r"выберите (?:верный|правильный) ответ|из (?:предложенных )?вариантов", task["prompt"], re.I)
-            else task
-            for task in raw_tasks
-        ]}
-    tasks = TaskPayload.model_validate(data).tasks
-    if _task_types(tasks) != expected:
-        raise ValueError("Количество и последовательность форматов заданий должны совпадать с планом.")
-    signatures = {_task_signature(task) for task in tasks}
-    if len(signatures) != len(tasks) or signatures.intersection(_task_signature(task) for task in previous):
-        raise ValueError("Задания должны различаться по вопросу или исходному примеру.")
-    for index, task in enumerate(tasks):
-        _check_task(task)
-        if plan:
-            if plan[index].get("pronunciation_focus"):
-                _check_pronunciation_task(task, index + 1)
-            elif _reflexive_spelling(plan[index].get("subtopic", "")):
-                _check_reflexive_task(task, index + 1)
-        if not practice:
-            task.hint = ""
-        elif not task.hint or task.hint.casefold() == task.answer.casefold():
-            task.hint = PRACTICE_HINTS[task.type]
-    return tasks
+    if isinstance(raw_tasks, list) and len(raw_tasks) == 1 and isinstance(raw_tasks[0], dict):
+        raw = raw_tasks[0]
+        if (raw.get("type") in ("short", "fill", "extended") and isinstance(raw.get("prompt"), str)
+                and not re.search(r"выберите (?:верный|правильный) ответ|из (?:предложенных )?вариантов", raw["prompt"], re.I)):
+            data = {**data, "tasks": [{**raw, "options": []}]}
+    task, = TaskPayload.model_validate(data).tasks
+    if task.type != plan["type"]:
+        raise ValueError(f"Верни одно задание формата {plan['type']}.")
+    _check_task(task)
+    if plan.get("pronunciation_focus"):
+        _check_pronunciation_task(task, position)
+    elif _reflexive_spelling(plan.get("subtopic", "")):
+        _check_reflexive_task(task, position)
+    if not practice:
+        task.hint = ""
+    elif not task.hint or task.hint.casefold() == task.answer.casefold():
+        task.hint = PRACTICE_HINTS[task.type]
+    return task
 
 
 def _check_generated_text(value: object, path: str = "ответ") -> None:
@@ -589,19 +611,21 @@ def _check_generated_text(value: object, path: str = "ответ") -> None:
         raise ValueError(f"В поле {path} осталась служебная разметка. Верни в нём только учебный текст по схеме.")
 
 
-async def _validated(chat: CompletionProvider, goal: str, data: dict, parse: Callable[[dict], T], shape: type[Model] | dict, max_tokens: int = 6_144) -> T:
+async def _validated(
+    chat: CompletionProvider, goal: str, data: dict, parse: Callable[[dict], T], shape: type[Model] | dict,
+    max_tokens: int = 6_144, *, attempts: int = 2,
+) -> T:
     initial = f"{goal}\n\nВходные данные JSON:\n{_json(data)}"
     schema = shape if isinstance(shape, dict) else shape.model_json_schema()
-
-    async def complete(prompt: str) -> T:
-        raw = await chat.complete(SYSTEM, prompt, max_tokens, schema)
-        _check_generated_text(raw)
-        return parse(raw)
-
-    try:
-        return await complete(initial)
-    except (InvalidCompletion, KeyError, TypeError, ValueError) as failure:
+    retry = ""
+    for attempt in range(attempts):
         try:
+            raw = await chat.complete(SYSTEM, initial + retry, max_tokens, schema)
+            _check_generated_text(raw)
+            return parse(raw)
+        except (InvalidCompletion, KeyError, TypeError, ValueError) as failure:
+            if attempt + 1 == attempts:
+                raise InvalidCompletion("Модель не смогла подготовить полный материал в заданном формате. Уменьшите объём или попробуйте ещё раз.") from failure
             retry = "\n\nПредыдущий ответ не прошёл проверку формата, полноты либо ключей. Строго выполни все требования."
             if isinstance(failure, ValidationError):
                 error = failure.errors(include_url=False, include_context=False, include_input=False)[0]
@@ -609,9 +633,6 @@ async def _validated(chat: CompletionProvider, goal: str, data: dict, parse: Cal
                 retry += f" Исправь поле {location}: {error['msg']}."
             elif isinstance(failure, ValueError):
                 retry += f" Ошибка проверки: {failure}."
-            return await complete(initial + retry)
-        except (InvalidCompletion, KeyError, TypeError, ValueError) as exc:
-            raise InvalidCompletion("Модель не смогла подготовить полный материал в заданном формате. Уменьшите объём или попробуйте ещё раз.") from exc
 
 
 def _normalized_subtopic_title(value: str) -> str:
@@ -1343,21 +1364,18 @@ def _practice_reference(practice: list[Task]) -> list[dict]:
     return [{"type": task.type, "prompt": task.prompt[:350], "example": task.example[:220], "answer": task.answer[:140]} for task in practice]
 
 
-def _task_plan(topic: Topic, schedule: list[tuple[TaskType, Difficulty]], positions: list[int]) -> list[dict]:
-    focus = {"topic": _topic_heading(topic)}
+def _task_plan(topic: Topic, task_type: TaskType, difficulty: Difficulty) -> dict:
+    plan = {"topic": _topic_heading(topic), "type": task_type, "difficulty": difficulty}
     if topic.subtopics:
         subtopic = topic.subtopics[0]
-        focus["subtopic"] = subtopic.title
+        plan["subtopic"] = subtopic.title
         if _is_reflexive_pronunciation(subtopic):
-            focus["pronunciation_focus"] = True
-    return [
-        {**focus, "type": schedule[position][0], "difficulty": schedule[position][1]}
-        for position in positions
-    ]
+            plan["pronunciation_focus"] = True
+    return plan
 
 
 def _focused_task_offset(data: dict, practice: bool) -> int:
-    first = data.get("first_task_number", 1) - 1
+    first = data["task_numbers"][0] - 1
     if practice:
         return first
     variant = (data.get("work_number", 1) - 1) * 4 + data.get("variant_number", 1) - 1
@@ -1366,153 +1384,116 @@ def _focused_task_offset(data: dict, practice: bool) -> int:
     return PRACTICE_LIMIT + variant * ASSESSMENT_LIMIT + first
 
 
-async def _generate_tasks(chat: CompletionProvider, data: dict, goal: str, previous: list[Task] | None = None, practice: bool = False) -> list[Task]:
-    plan = data["plan"]
-    expected = [entry["type"] for entry in plan]
-    selected = [_reflexive_spelling(entry.get("subtopic", "")) for entry in plan]
-    pronunciation = [bool(entry.get("pronunciation_focus")) for entry in plan]
+async def _generate_task(
+    chat: CompletionProvider, data: dict, goal: str, generated: GeneratedTasks, scope: str, *, practice: bool,
+) -> Task:
+    plan, = data["plan"]
+    task_type = plan["type"]
+    position, = data["task_numbers"]
+    spelling = _reflexive_spelling(plan.get("subtopic", ""))
+    pronunciation = bool(plan.get("pronunciation_focus"))
     offset = _focused_task_offset(data, practice)
-    if any(selected):
-        cues = task_cues(len(plan), offset)
-        plan = [
-            {**entry, "reflexive_context": cue} if focused else entry
-            for entry, focused, cue in zip(plan, selected, cues, strict=True)
-        ]
-        data = {**data, "plan": plan}
-    preceding_tasks = previous or []
-    schema = TaskPayload.model_json_schema()
-    schema["properties"]["tasks"].update(minItems=len(expected), maxItems=len(expected))
-    properties = schema["$defs"]["Task"]["properties"]
-    properties["type"]["enum"] = list(dict.fromkeys(expected))
-    if not any(kind in {"choice", "boolean"} for kind in expected):
-        properties["options"].update(minItems=0, maxItems=0)
+    if spelling:
+        plan = {**plan, "reflexive_context": task_cues(1, offset)[0]}
     focused_instruction = (
-        "Только в позициях с reflexive_context помести в example предложение с подлинной проверяемой формой или с пропуском в ней; "
+        "При reflexive_context помести в example предложение с подлинной проверяемой формой или с пропуском в ней; "
         "в prompt прямо спроси о выборе -тся/-ться или мягком знаке перед -ся. В explanation обоснуй написание этой формы. "
-        "Используй конкретную пару finite/infinitive, subject, tail и указанную форму из reflexive_context для соответствующей позиции. "
+        "Используй конкретную пару finite/infinitive, subject, tail и указанную форму из reflexive_context. "
         "Для инфинитива используй governor перед формой, а для третьего лица не добавляй governor. Сохрани предложение в example даже при пропуске. "
         "При выборе между двумя корректными формами дай предложение, которое подходит только одной, либо явно назови нужную форму. "
-        "Вопрос о правиле без примера допускается, если он прямо спрашивает об условии написания. В этих позициях не давай задания на спряжение или вид. "
-        if any(selected) else ""
+        "Вопрос о правиле без примера допускается, если он прямо спрашивает об условии написания. Не давай задания на спряжение или вид. "
+        if spelling else ""
     )
     pronunciation_instruction = (
-        "При pronunciation_focus в каждом задании прямо проверяй произношение -тся/-ться или сравнение их звучания. "
+        "При pronunciation_focus проверяй произношение -тся/-ться или сравнение их звучания. "
         "В prompt назови звук, звучание или произношение. В example вынеси реальную словоформу или предложение с ней. "
         "В prompt формата short попроси ученика ответить своими словами. В формате choice вынеси варианты в options. "
         "Говори «сочетание в конце глагола». В объяснении покажи звучание [ца]. "
         "Не спрашивай о выборе написания, буквы, мягкого знака или вопроса к глаголу. "
-        if any(pronunciation) else ""
+        if pronunciation else ""
     )
 
-    def parse(value: dict) -> list[Task]:
-        return _decode_tasks(value, expected, preceding_tasks, practice, plan)
+    def parse(value: dict) -> Task:
+        return generated.accept(_decode_task(value, plan, position, practice), scope)
 
-    try:
-        return await _validated(
-            chat,
-            f"{goal}\n{TASK_FORMAT}\nВерни {{\"tasks\":[...]}}. Каждая позиция соответствует элементу плана. "
-            "Когда указан subtopic, проверяй именно это умение и сохраняй его в условии, правильном ответе и объяснении. "
-            f"{focused_instruction}{pronunciation_instruction}"
-            "Соблюдай границы единственной темы этого запроса. В каждом задании задай один вопрос, сохраняй количество и форматы.",
-            data,
-            parse,
-            schema,
-            max_tokens=MATERIAL_OUTPUT_TOKENS,
-        )
-    except InvalidCompletion:
-        if not all(spelling or sound for spelling, sound in zip(selected, pronunciation, strict=True)):
-            raise
-        logger.warning("Не удалось сгенерировать задания по -тся/-ться, используем %d проверенных заданий", len(expected))
+    async with generated.slots:
+        schema = TaskPayload.model_json_schema()
+        properties = schema["$defs"]["Task"]["properties"]
+        properties["type"]["enum"] = [task_type]
+        if task_type not in {"choice", "boolean"}:
+            properties["options"].update(minItems=0, maxItems=0)
+        payload = {
+            **data, "plan": [plan],
+            "previous_tasks": [
+                {"prompt": task.prompt[:180], "example": task.example[:180]}
+                for task in generated.recent.get(scope, ())
+            ],
+        }
         try:
-            grouped = {}
-            used_tasks = preceding_tasks
-            for focus, fallback in ((False, fallback_tasks), (True, fallback_pronunciation_tasks)):
-                formats = [kind for kind, sound in zip(expected, pronunciation, strict=True) if sound == focus]
-                matched = fallback(formats, used_tasks, offset=offset, practice=practice)
-                grouped[focus] = iter(matched)
-                used_tasks = [*used_tasks, *matched]
-            tasks = [next(grouped[sound]) for sound in pronunciation]
-            return parse({"tasks": [task.model_dump() for task in tasks]})
-        except ValueError as exc:
-            raise InvalidCompletion("Не удалось собрать корректные задания по -тся/-ться.") from exc
+            return await _validated(
+                chat,
+                f"{goal}\n{TASK_FORMAT}\nВерни {{\"tasks\":[...]}} с одним заданием формата {task_type} из plan. "
+                "Пиши условие без номера задания. "
+                "Условия и языковые примеры из previous_tasks уже использованы. Выбери новую лексику и другой пример. "
+                "Когда указан subtopic, проверяй именно это умение и сохраняй его в условии, правильном ответе и объяснении. "
+                f"{focused_instruction}{pronunciation_instruction}",
+                payload, parse, schema, max_tokens=MATERIAL_OUTPUT_TOKENS, attempts=TASK_GENERATION_ATTEMPTS,
+            )
+        except InvalidCompletion as exc:
+            if not (spelling or pronunciation):
+                variant = f" в варианте {data['variant_number']}" if "variant_number" in data else ""
+                raise InvalidCompletion(
+                    f"Модель не смогла подготовить задание {position}{variant} после нескольких попыток."
+                ) from exc
+            logger.warning("Не удалось сгенерировать задание по -тся/-ться, используем проверенный пример")
+            fallback = fallback_pronunciation_tasks if pronunciation else fallback_tasks
+            try:
+                task, = fallback([task_type], list(generated.accepted.values()), offset=offset, practice=practice)
+                return parse({"tasks": [task.model_dump()]})
+            except ValueError as failure:
+                raise InvalidCompletion("Не удалось подобрать корректное задание по -тся/-ться.") from failure
 
 
 async def _generate_scoped_tasks(
     chat: CompletionProvider, sessions: list[TopicSession], schedule: list[tuple[TaskType, Difficulty]], goal: str,
-    *, assessment: AssessmentSession | None = None,
+    generated: GeneratedTasks, *, assessment: AssessmentSession | None = None,
 ) -> tuple[list[Task], list[list[Task]]]:
-    slots: list[list[int]] = [[] for _ in sessions]
+    contexts = [session.context for session in sessions]
+    if assessment is not None:
+        contexts = [
+            {**context, "practice": _practice_reference(practice), "work_number": assessment.work + 1,
+             "variant_number": assessment.variant + 1, "context_hint": assessment.context_hint}
+            for context, practice in zip(contexts, assessment.practice, strict=True)
+        ]
+    keys = [_topic_key(session.topic) for session in sessions]
     offset = assessment.work if assessment else 0
-    for position in range(len(schedule)):
-        slots[_scope_index(position, len(sessions), offset)].append(position)
-
-    async def scoped(index: int, blocked: list[Task] | None = None) -> list[Task]:
-        session = sessions[index]
-        positions = slots[index]
-        practice = assessment.practice[index] if assessment else []
-        data = session.context
-        if assessment:
-            data = {
-                **data,
-                "practice": _practice_reference(practice),
-                "work_number": assessment.work + 1,
-                "variant_number": assessment.variant + 1,
-                "context_hint": assessment.context_hint,
-            }
-        instruction = goal
-        if blocked:
-            instruction += " Подбери другие условия и новые языковые примеры для этого фрагмента."
-        tasks: list[Task] = []
-        for start in range(0, len(positions), ASSESSMENT_CHUNK):
-            chunk = positions[start : start + ASSESSMENT_CHUNK]
-            generated = await _generate_tasks(
-                chat,
-                {
-                    **data,
-                    "first_task_number": chunk[0] + 1,
-                    "last_task_number": chunk[-1] + 1,
-                    "task_numbers": [position + 1 for position in chunk],
-                    "plan": _task_plan(session.topic, schedule, chunk),
-                    "previous_tasks": [
-                        {"prompt": task.prompt[:180], "example": task.example[:180]}
-                        for task in tasks[-ASSESSMENT_CHUNK:]
-                    ],
-                },
-                instruction,
-                previous=[*practice, *tasks, *(blocked or [])],
-                practice=assessment is None,
-            )
-            tasks.extend(generated)
-        return tasks
-
-    by_scope = await _parallel([scoped(index) for index in range(len(sessions))])
-    # Detect coincidental copies across independent sessions without sending another topic to GigaChat.
-    seen = {
-        _task_signature(task): task
-        for scope in (assessment.practice if assessment else [])
-        for task in scope
-    }
-    by_position = {}
-    for index, tasks in enumerate(by_scope):
-        blocked = [seen[signature] for task in tasks if (signature := _task_signature(task)) in seen]
-        if blocked:
-            tasks = await scoped(index, list(seen.values()))
-            by_scope[index] = tasks
-        seen.update((_task_signature(task), task) for task in tasks)
-        by_position.update(zip(slots[index], tasks, strict=True))
-    return [by_position[index] for index in range(len(schedule))], by_scope
+    scopes = [_scope_index(position, len(sessions), offset) for position in range(len(schedule))]
+    tasks = await _parallel([
+        _generate_task(
+            chat,
+            {**contexts[scope], "task_numbers": [position + 1],
+             "plan": [_task_plan(sessions[scope].topic, *schedule[position])]},
+            goal, generated, keys[scope], practice=assessment is None,
+        )
+        for position, scope in enumerate(scopes)
+    ])
+    by_scope: list[list[Task]] = [[] for _ in sessions]
+    for scope, task in zip(scopes, tasks, strict=True):
+        by_scope[scope].append(task)
+    return tasks, by_scope
 
 
 async def _generate_works(
     chat: CompletionProvider, request: GenerateRequest, sessions: list[TopicSession], practice: list[list[Task]],
+    generated: GeneratedTasks,
 ) -> list[Work]:
     settings = request.settings
     schedule = task_schedule(settings)
     contexts = ("школьный музей", "наблюдение за природой", "поездка на выставку", "школьная газета", "городской парк")
     work_type = "контрольной работы" if settings.kind == "test" else "самостоятельной работы"
     goal = (
-        f"Подготовь фрагмент {work_type} по указанной теме. Опирайся на умения из теории и тренировочных примеров. "
-        "Составь задания для переданного плана без нумерации в тексте. Используй новый текст и примеры, "
+        f"Подготовь одно задание для {work_type} по указанной теме. Опирайся на умения из теории и тренировочных примеров. "
+        "Соблюдай план. Используй новый текст и примеры, "
         "отличные от практики и предыдущих заданий этой сессии. Варианты должны быть равноценными по сложности. "
         "Используй context_hint, если он подходит теме и пожеланиям учителя."
     )
@@ -1520,7 +1501,7 @@ async def _generate_works(
     async def assessment(work: int, variant: int) -> Variant:
         position = work * settings.variant_count + variant + int(settings.kind == "test")
         session = AssessmentSession(work, variant, contexts[position % len(contexts)], practice)
-        tasks, _ = await _generate_scoped_tasks(chat, sessions, schedule, goal, assessment=session)
+        tasks, _ = await _generate_scoped_tasks(chat, sessions, schedule, goal, generated, assessment=session)
         return Variant(title=f"Вариант {variant + 1}", tasks=tasks)
 
     positions = [(work, variant) for work in range(settings.assignment_count) for variant in range(settings.variant_count)]
@@ -1547,14 +1528,14 @@ def _task_groups(material: Material, kind: str) -> list[tuple[str, list[Task]]]:
 
 async def _review_material_tasks(
     chat: CompletionProvider, material: Material, request: GenerateRequest, topics: list[dict], original: Material | None = None,
-    *, isolated_topics: bool = False,
+    *, generated: GeneratedTasks | None = None,
 ) -> ReviewResult:
     groups = _task_groups(material, request.settings.kind)
     before = dict(_task_groups(original, request.settings.kind)) if original is not None else {}
     entries = [
         (
             f"{name}, задание {index + 1}", tasks, index,
-            _scope_index(index, len(topics), group_index // request.settings.variant_count) if isolated_topics else None,
+            _scope_index(index, len(topics), group_index // request.settings.variant_count) if generated is not None else None,
         )
         for group_index, (name, tasks) in enumerate(groups)
         for index, task in enumerate(tasks)
@@ -1576,8 +1557,14 @@ async def _review_material_tasks(
             topics if scope is None else [topics[scope]], request.settings.grade,
             labels=[name for name, _, _, _ in batch], allow_repairs=original is None,
         )
-        for (_, tasks, index, _), task in zip(batch, checked_tasks, strict=True):
-            tasks[index] = task
+        skipped = []
+        for (name, tasks, index, _), task in zip(batch, checked_tasks, strict=True):
+            if generated is not None and not generated.update(tasks[index], task):
+                skipped.append(f"{name}. Автоматическая правка создавала дубль, сохранено исходное задание.")
+            else:
+                tasks[index] = task
+        if skipped:
+            result = replace(result, corrected=result.corrected - len(skipped), issues=(*result.issues, *skipped))
         return result
 
     by_scope = {}
@@ -1626,6 +1613,7 @@ def _scoped_request(request: GenerateRequest) -> GenerateRequest:
 
 async def _generate_material(
     chat: CompletionProvider, request: GenerateRequest, topics: list[Topic], references: ReferenceMap,
+    generated: GeneratedTasks,
 ) -> Material:
     request = _scoped_request(request)
     settings = request.settings
@@ -1664,12 +1652,13 @@ async def _generate_material(
     if settings.kind != "theory":
         practice, practice_by_scope = await _generate_scoped_tasks(
             chat, sessions, practice_schedule(settings),
-            "Составь тренировочные задания по единственной теме этого запроса. Для каждого задания добавь "
+            "Составь одно тренировочное задание по единственной теме этого запроса. Добавь "
             "короткую подсказку без готового ответа. В explanation объясни решение на конкретном примере. "
             "Используй новое языковое наполнение, отличное от примеров в теории.",
+            generated,
         )
         if settings.kind in ASSESSMENT_KINDS:
-            works = await _generate_works(chat, request, sessions, practice_by_scope)
+            works = await _generate_works(chat, request, sessions, practice_by_scope, generated)
 
     material = Material(
         title=material_title(settings, request.topics),
@@ -1677,7 +1666,7 @@ async def _generate_material(
         sources=_public_sources(topics, references),
     )
     if review_enabled:
-        task_review = await _review_material_tasks(chat, material, request, contexts, isolated_topics=True)
+        task_review = await _review_material_tasks(chat, material, request, contexts, generated=generated)
         material.quality_review = _quality_summary(reviewed_sections, task_review)
     return material
 
@@ -1688,8 +1677,9 @@ async def generate_routed_materials(routed: list[tuple[CompletionProvider, Gener
         if request.settings.kind != "theory" and request.settings.task_count < len(topics):
             raise ProviderError(f"Для выбранных тем и подтем укажите не меньше {len(topics)} заданий.", 422)
     references = await _source_lookup([topic for topics in sessions for topic in topics])
+    generated = GeneratedTasks()
     return await _parallel([
-        _generate_material(chat, request, topics, references)
+        _generate_material(chat, request, topics, references, generated)
         for (chat, request), topics in zip(routed, sessions, strict=True)
     ])
 

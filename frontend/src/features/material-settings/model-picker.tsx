@@ -1,4 +1,4 @@
-import { type Kind, type ModelCatalog, type ModelSelections, selectedModelId } from '../../entities/material';
+import { type Kind, type ModelCatalog, type ModelSelections, modelDisplayName, selectedModelId } from '../../entities/material';
 import { ErrorNotice, Spinner } from '../../shared/ui';
 
 export type ModelCatalogState = { status: 'loading' } | { status: 'error'; error: string } | { status: 'ready'; catalog: ModelCatalog };
@@ -33,7 +33,7 @@ export function ModelPicker({ state, selectedKinds, selections, onChange, onRetr
         return <label key={kind}>{kindLabels[kind]}
           <select value={value} aria-invalid={!available || undefined} onChange={(event) => onChange(kind, event.target.value)}>
             {!available && <option value={value} disabled>{value ? 'Модель недоступна' : 'Выберите модель'}</option>}
-            {models.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
+            {models.map((model) => <option key={model.id} value={model.id}>{modelDisplayName(model)}</option>)}
           </select>
         </label>;
       })}

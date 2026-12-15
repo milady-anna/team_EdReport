@@ -69,6 +69,10 @@ export const isAssessment = (kind: Kind) => kind === 'test' || kind === 'indepen
 export const formatDate = (date: string) => new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(date));
 export const settingsGroup = (kind: Kind): SettingsGroup => kind === 'independent' || kind === 'test' ? kind : 'lesson';
 
+export function modelDisplayName(model: GenerationModel): string {
+  return model.id === 'gigachat' && model.label === 'GigaChat-2' ? 'GigaChat 2 Lite' : model.label;
+}
+
 const yandexModelAliases = new Map([
   ['yandex:yandexgpt/latest', 'yandex:yandexgpt-5-pro'],
   ['yandex:yandexgpt/rc', 'yandex:yandexgpt-5.1'],

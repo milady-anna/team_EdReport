@@ -1,6 +1,6 @@
 import { BookOpen, Check, ChevronDown, Download, Eye, FileDown, FileText, History, Pencil, Save, Sparkles } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
-import { asTheoryRule, formatDate, isAssessment, kinds, taskTypes, type Audience, type FileFormat, type Kind, type Material, type Mode, type Project, type QualityReview, type Task, type TheorySection, type Version } from '../../entities/material';
+import { asTheoryRule, formatDate, isAssessment, kinds, modelDisplayName, taskTypes, type Audience, type FileFormat, type Kind, type Material, type Mode, type Project, type QualityReview, type Task, type TheorySection, type Version } from '../../entities/material';
 import { api } from '../../entities/material/api';
 import { SourceReferences } from '../../entities/material/source-references';
 import { Dialog, ErrorNotice, message, Spinner } from '../../shared/ui';
@@ -158,7 +158,7 @@ export function MaterialEditor({ project, generationMode, onProject, onAiUsed, o
   return <>
     <div className="studio-grid editor-grid">
       <section className="panel editor-panel" aria-labelledby="editor-title">
-        <div className="panel-heading"><span className="heading-icon"><BookOpen size={22}/></span><div><h2 id="editor-title">Редактор материала</h2><p>{kinds[project.settings.kind].label} · Русский язык · {project.settings.grade} класс{project.model?.label && <> · {keepWordsTogether(project.model.label)}</>}</p></div></div>
+        <div className="panel-heading"><span className="heading-icon"><BookOpen size={22}/></span><div><h2 id="editor-title">Редактор материала</h2><p>{kinds[project.settings.kind].label} · Русский язык · {project.settings.grade} класс{project.model?.label && <> · {keepWordsTogether(modelDisplayName(project.model))}</>}</p></div></div>
         {!!(focusedTopics.length || sources.length) && <details className="material-basis">
           <summary>{focusedTopics.length && sources.length ? 'Подтемы и источники' : focusedTopics.length ? 'Выбранные подтемы' : 'Источники материала'}</summary>
           {!!focusedTopics.length && <ul>{focusedTopics.map((topic) => <li key={topic.id}><strong>{keepWordsTogether(topic.title)}</strong><ul>
